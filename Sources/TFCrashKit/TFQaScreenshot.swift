@@ -1,0 +1,206 @@
+import UIKit
+
+/// Real, pixel screenshots — the one place in this SDK that reads the screen.
+///
+/// # Why this exists at all
+///
+/// The crash path has no pixel code path by design, because a frame captured automatically on a
+/// Transflo screen is a bill of lading captured automatically. This one is reached from exactly
+/// two places, both inside a QA recording: the tester's **Take screenshot** button, and an
+/// `auto` / `video` request from the shared core, which only ever issues one when the capture
+/// config is internal and asks for pixels. Production never gets one — the shared
+/// `TFCapturePolicy` refuses it, and refuses the resulting image again if one arrives anyway.
+///
+/// # Masking happens before encoding
+///
+/// Text inputs, secure fields and every `maskedViews` match are filled with an opaque block
+/// **inside the render**, before the image exists as a bitmap anyone else can read, let alone
+/// as a JPEG. The rectangles come from a geometry-only walk
+/// (`TFUIKitWireframeSerializer.pixelMaskRects`) taken in the same main-thread turn.
+///
+/// A `FlutterView`'s widgets are invisible to that walk. When one is on screen the Flutter plugin
+/// is asked for its rectangles; if it does not answer in time, or no plugin is installed, **the
+/// whole Flutter surface is masked**. Failing closed costs a tester one useless screenshot;
+/// failing open costs someone's typed password.
+///
+/// # What it cannot capture
+///
+/// `drawHierarchy(in:afterScreenUpdates:)` renders through the app's own layer tree, so
+/// anything the GPU composites outside it comes back blank: `AVPlayerLayer` with protected
+/// content is one example that stays a limitation to state, not a bug to chase.
+///
+/// `CAMetalLayer` — which is exactly how a `FlutterView` renders — is a different case:
+/// Apple's own docs for this method say a Metal- or GL-backed layer is only included when
+/// `afterScreenUpdates` is `true`, so that is what is passed.
+///
+/// # Threads
+///
+/// The walk and the render run on the main thread (UIKit requires it); JPEG encoding does not.
+public enum TFQaScreenshot {
+
+    public struct Result {
+        public let jpeg: Data
+        public let width: Int
+        public let height: Int
+        public let scale: CGFloat
+        /// How many regions were painted over.
+        public let maskedRegions: Int
+    }
+
+    /// Supplies Dart-side mask rectangles for an embedded `FlutterView`. Set by the Flutter
+    /// plugin. Called on the main thread; must call back exactly once with rectangles in the
+    /// Flutter view's logical pixels (= points), or nil to mask the whole surface.
+    public nonisolated(unsafe) static var flutterMaskProvider:
+        ((@escaping ([CGRect]?) -> Void) -> Void)?
+
+    private static let providerTimeout: TimeInterval = 0.4
+    private static let encodeQueue = DispatchQueue(label: "io.github.minaghalii.tfcrash.qa.encode", qos: .utility)
+
+    /// Captures every visible window except our own overlays, masked.
+    ///
+    /// `scaleFactor` multiplies the normal screenshot size (0.5 for a video frame). Call on the
+    /// main thread; `completion` runs on a background queue, with nil when nothing could be
+    /// captured.
+    @MainActor
+    public static func capture(
+        scaleFactor: CGFloat = 1,
+        maskedViews: [String],
+        maxDimension: CGFloat = 1_400,
+        quality: CGFloat = 0.7,
+        completion: @escaping (Result?) -> Void
+    ) {
+        let rules = TFQaPixelMaskRules(maskedViews: maskedViews)
+        let windows = visibleWindows()
+        guard let reference = windows.last,
+              reference.bounds.width > 0, reference.bounds.height > 0 else {
+            completion(nil)
+            return
+        }
+
+        let (nativeMasks, flutterSurfaces) = maskRects(in: windows, rules: rules)
+        let finish: ([CGRect]) -> Void = { masks in
+            guard let image = render(
+                windows: windows, reference: reference, masks: masks,
+                scaleFactor: scaleFactor, maxDimension: maxDimension
+            ) else {
+                completion(nil)
+                return
+            }
+            encodeQueue.async {
+                guard let jpeg = image.image.jpegData(compressionQuality: quality) else {
+                    completion(nil)
+                    return
+                }
+                completion(Result(
+                    jpeg: jpeg,
+                    width: Int(reference.bounds.width),
+                    height: Int(reference.bounds.height),
+                    scale: image.scale,
+                    maskedRegions: image.regions
+                ))
+            }
+        }
+
+        guard !flutterSurfaces.isEmpty else {
+            finish(nativeMasks)
+            return
+        }
+        guard let provider = flutterMaskProvider else {
+            finish(nativeMasks + flutterSurfaces)
+            return
+        }
+
+        // One answer only: whichever of the reply and the timeout lands first.
+        var answered = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + providerTimeout) {
+            guard !answered else { return }
+            answered = true
+            finish(nativeMasks + flutterSurfaces)
+        }
+        provider { dartRects in
+            DispatchQueue.main.async {
+                guard !answered else { return }
+                answered = true
+                guard let dartRects, let surface = flutterSurfaces.first else {
+                    finish(nativeMasks + flutterSurfaces)
+                    return
+                }
+                let placed = dartRects.map { $0.offsetBy(dx: surface.minX, dy: surface.minY) }
+                // Any further Flutter surface had nobody to answer for it.
+                finish(nativeMasks + placed + flutterSurfaces.dropFirst())
+            }
+        }
+    }
+
+    /// Mask rectangles across every window, in screen coordinates.
+    @MainActor
+    private static func maskRects(
+        in windows: [UIWindow],
+        rules: TFQaPixelMaskRules
+    ) -> ([CGRect], [CGRect]) {
+        var masks: [CGRect] = []
+        var flutter: [CGRect] = []
+        for window in windows {
+            let found = TFUIKitWireframeSerializer.pixelMaskRects(in: window, rules: rules)
+            let origin = window.frame.origin
+            masks += found.masks.map { $0.offsetBy(dx: origin.x, dy: origin.y) }
+            flutter += found.flutterSurfaces.map { $0.offsetBy(dx: origin.x, dy: origin.y) }
+        }
+        return (masks, flutter)
+    }
+
+    /// Draws the windows and fills the masks, in one render pass. Main thread.
+    @MainActor
+    private static func render(
+        windows: [UIWindow],
+        reference: UIWindow,
+        masks: [CGRect],
+        scaleFactor: CGFloat,
+        maxDimension: CGFloat
+    ) -> (image: UIImage, scale: CGFloat, regions: Int)? {
+        // Windows may have been torn down while a Flutter answer was awaited.
+        guard !reference.isHidden, reference.windowScene != nil else { return nil }
+        let bounds = reference.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
+
+        // Downscale to a sane upper bound rather than the device's native @3x. A 1290×2796
+        // capture is four times the bytes of a 1400-tall one and is no easier to read in a
+        // ticket, and every one of those bytes crosses a connection someone pays for.
+        let scale = min(1, maxDimension / max(bounds.width, bounds.height))
+            * min(max(scaleFactor, 0.1), 1)
+
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = scale
+        format.opaque = true
+
+        let regions = TFQaPixelMaskRules.imageRects(masks, scale: 1, imageSize: bounds.size)
+        let renderer = UIGraphicsImageRenderer(bounds: bounds, format: format)
+        let image = renderer.image { context in
+            UIColor.systemBackground.setFill()
+            context.fill(bounds)
+            for window in windows {
+                // `afterScreenUpdates: true` — required to pull in CAMetalLayer/CAEAGLLayer
+                // content (a FlutterView, in practice).
+                window.drawHierarchy(in: window.frame, afterScreenUpdates: true)
+            }
+            // The masks, inside the same render: the unmasked image never exists outside it.
+            TFQaPixelMaskRules.fillColor.setFill()
+            for region in regions { context.fill(region) }
+        }
+        return (image, scale, regions.count)
+    }
+
+    /// Windows worth drawing, back to front.
+    ///
+    /// The QA overlays are excluded: a screenshot with the bubble or its sheet in it documents
+    /// the SDK rather than the bug.
+    @MainActor
+    private static func visibleWindows() -> [UIWindow] {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .filter { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }
+            .flatMap(\.windows)
+            .filter { !($0 is TFQaOverlayWindow) && !$0.isHidden && $0.alpha > 0.01 }
+            .sorted { $0.windowLevel.rawValue < $1.windowLevel.rawValue }
+    }
+}

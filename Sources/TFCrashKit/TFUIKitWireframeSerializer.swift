@@ -8,9 +8,12 @@ import WebKit
 /// It reads geometry and classifies types, nothing more. Depth and node count are capped so a
 /// pathological hierarchy cannot stall a frame.
 ///
-/// SwiftUI is covered for free: it renders into UIKit host views, so the walk sees real
-/// `UILabel`/`UIImageView` leaves for most content. Views backed by `CAMetalLayer` or
-/// `AVPlayerLayer` are classified `.opaque`, which is honest — we genuinely cannot see them.
+/// SwiftUI draws text, images and most controls inside one hosting view, with no `UIView` per
+/// element, so a plain view walk sees a single blank box. The walk therefore also reads the
+/// Core Animation layers SwiftUI draws into (see `swiftUINodes`): text, images and filled shapes,
+/// with their frames, colours and corner radii. SwiftUI text is always recorded as masked bars:
+/// its words exist only as pixels. Views backed by `CAMetalLayer` or `AVPlayerLayer` are
+/// classified `.opaque`, which is honest — we genuinely cannot see them.
 public enum TFUIKitWireframeSerializer {
 
     private static let maxDepth = 40
@@ -45,15 +48,20 @@ public enum TFUIKitWireframeSerializer {
         }
         state.nodeCount += 1
 
-        let type = classify(view)
+        var type = classify(view)
         let frame = view.superview?.convert(view.frame, to: view.window) ?? view.frame
         let label = labelOf(view)
         let content = contentOf(view, type: type, rules: state.rules, label: label)
 
         // A masked node is a wall. Descending into it could only surface what the mask hides.
         var children: [TFNode] = []
+        if !content.masked, !(view is WKWebView), let window = view.window {
+            // Drawn first: the view's UIKit subviews (text fields, scroll views) sit above it.
+            children = swiftUINodes(of: view, in: window, &state)
+            if !children.isEmpty, type == .unknown { type = .container }
+        }
         if !content.masked, !(view is WKWebView) {
-            children.reserveCapacity(view.subviews.count)
+            children.reserveCapacity(children.count + view.subviews.count)
             for subview in view.subviews {
                 if let child = walk(subview, &state, depth: depth + 1) {
                     children.append(child)
@@ -77,6 +85,88 @@ public enum TFUIKitWireframeSerializer {
             ts: content.textSize,
             id: label,
             c: children
+        )
+    }
+
+    // MARK: - SwiftUI
+
+    /// SwiftUI draws into Core Animation layers that belong to no `UIView`: text into
+    /// `CGDrawingLayer`s, images into `ImageLayer`s, fills and button backgrounds into plain layers
+    /// with a background colour. Their frames are the wireframe of a SwiftUI screen.
+    ///
+    /// SwiftUI's accessibility tree would also name roles, but it is built only while an
+    /// assistive technology is running, so it is empty on almost every device. Layers are public
+    /// to read and always there.
+    static func isSwiftUILayer(_ layer: CALayer) -> Bool {
+        guard let delegate = layer.delegate else { return false }
+        return String(describing: type(of: delegate)).contains("SwiftUI")
+    }
+
+    /// The SwiftUI-drawn content of `view`, as wireframe nodes in `window` coordinates.
+    ///
+    /// Layers that back a `UIView` are skipped: the view walk reaches those views (a SwiftUI
+    /// `TextField` is a real `UITextField`, a `ScrollView` a real `UIScrollView`).
+    private static func swiftUINodes(of view: UIView, in window: UIView, _ state: inout WalkState) -> [TFNode] {
+        var nodes: [TFNode] = []
+
+        func visit(_ layer: CALayer, depth: Int) {
+            for sublayer in layer.sublayers ?? [] {
+                guard !(sublayer.delegate is UIView) else { continue }
+                guard !sublayer.isHidden, sublayer.opacity > 0.01 else { continue }
+                guard depth <= maxDepth, state.nodeCount < maxNodes else {
+                    state.truncated = true
+                    return
+                }
+                if isSwiftUILayer(sublayer), let node = node(for: sublayer, in: window, &state) {
+                    nodes.append(node)
+                }
+                visit(sublayer, depth: depth + 1)
+            }
+        }
+
+        visit(view.layer, depth: 0)
+        return nodes
+    }
+
+    private static func node(for layer: CALayer, in window: UIView, _ state: inout WalkState) -> TFNode? {
+        let frame = layer.convert(layer.bounds, to: window.layer)
+        guard frame.width > 0, frame.height > 0 else { return nil }
+
+        let className = String(describing: type(of: layer))
+        let fill = layer.backgroundColor ?? (layer as? CAShapeLayer)?.fillColor
+        let background = fill.map { UIColor(cgColor: $0) }.flatMap(hexString)
+        let type: TFNodeType
+        var textSize: Float?
+        var textLength: Int?
+        if className.contains("Image") {
+            type = .image
+        } else if className.contains("Drawing"), layer.contents != nil {
+            // Text, almost always. Its words are pixels in the layer and are never read; the
+            // replay draws bars as wide as the text actually is.
+            type = .text
+            let size = max(8, min(Float(frame.height) / 1.25, 20))
+            let lines = max(1, Int(Float(frame.height) / (size * 1.35)))
+            textSize = size
+            textLength = Int(Float(frame.width) / (size * 0.52)) * lines
+        } else if background != nil {
+            type = .container
+        } else {
+            return nil  // A grouping layer with nothing of its own to draw.
+        }
+        state.nodeCount += 1
+
+        return TFNode(
+            t: type,
+            x: Float(frame.origin.x),
+            y: Float(frame.origin.y),
+            w: Float(frame.size.width),
+            h: Float(frame.size.height),
+            bg: type == .container ? background : nil,
+            r: Float(layer.cornerRadius),
+            o: layer.opacity,
+            m: type == .text || (type == .image && !state.rules.allowsImageContent()),
+            n: textLength,
+            ts: textSize
         )
     }
 

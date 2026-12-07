@@ -18,8 +18,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "Monflo",
-            url: "https://github.com/mina-ghalii/Monflo-iOS/releases/download/0.1.3/Monflo.xcframework.zip",
-            checksum: "659081256c6a8d4a2fa1a00898c7224dc7f9a0f2896570616f848614535d9675"
+            url: "https://github.com/mina-ghalii/Monflo-iOS/releases/download/0.1.4/Monflo.xcframework.zip",
+            checksum: "1c0fbe66f9f765706ca5ff6dbf63d062d3e5536a54d2755b7f5aa9f1a1894918"
         ),
         .target(name: "TFCrashKit"),
         .target(name: "TFCrashBridge", dependencies: ["TFCrashKit", "Monflo"]),

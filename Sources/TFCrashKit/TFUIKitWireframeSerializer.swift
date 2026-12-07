@@ -28,7 +28,8 @@ public enum TFUIKitWireframeSerializer {
 
     /// - Returns: nil when nothing may be captured from this view.
     public static func serialize(view: UIView, rules: TFRedactionRules) -> Result? {
-        var state = WalkState(rules: rules, origin: view.bounds.origin)
+        var state = WalkState(rules: rules, origin: view.bounds.origin,
+                              marked: TFSwiftUIMasking.rects(in: view.window ?? (view as? UIWindow)))
         guard let root = walk(view, &state, depth: 0) else { return nil }
         return Result(root: root, nodeCount: state.nodeCount, truncated: state.truncated)
     }
@@ -36,6 +37,8 @@ public enum TFUIKitWireframeSerializer {
     private struct WalkState {
         let rules: TFRedactionRules
         let origin: CGPoint
+        /// `View.monfloMasked()` regions, window coordinates: SwiftUI layers inside are dropped.
+        let marked: [CGRect]
         var nodeCount = 0
         var truncated = false
     }
@@ -131,6 +134,9 @@ public enum TFUIKitWireframeSerializer {
     private static func node(for layer: CALayer, in window: UIView, _ state: inout WalkState) -> TFNode? {
         let frame = layer.convert(layer.bounds, to: window.layer)
         guard frame.width > 0, frame.height > 0 else { return nil }
+        // Mostly inside a marked region: not recorded at all, not even its frame (a signature's
+        // stroke layers would draw the signature). The marker's own blank node covers the area.
+        guard !isMostlyMarked(frame, state.marked) else { return nil }
 
         let className = String(describing: type(of: layer))
         let fill = layer.backgroundColor ?? (layer as? CAShapeLayer)?.fillColor
@@ -240,8 +246,19 @@ public enum TFUIKitWireframeSerializer {
         return (nil, nil, nil, false, false)
     }
 
+    /// At least half of `frame` lies inside one of `marked`.
+    static func isMostlyMarked(_ frame: CGRect, _ marked: [CGRect]) -> Bool {
+        let area = frame.width * frame.height
+        guard area > 0 else { return false }
+        return marked.contains { region in
+            let overlap = region.intersection(frame)
+            return !overlap.isNull && overlap.width * overlap.height >= area / 2
+        }
+    }
+
     private static func classify(_ view: UIView) -> TFNodeType {
         if view is WKWebView { return .web }
+        if view is TFMonfloMaskView { return .opaque }
         if view is UITextField || view is UITextView { return .input }
         if view is UIButton { return .button }
         if view is UISwitch { return .switch }
@@ -306,6 +323,11 @@ public enum TFUIKitWireframeSerializer {
             let className = String(describing: type(of: view))
             if className.hasPrefix("FlutterView") {
                 flutter.append(view.convert(view.bounds, to: window))
+                return
+            }
+
+            if view is TFMonfloMaskView {
+                masks.append(view.convert(view.bounds, to: window))
                 return
             }
 

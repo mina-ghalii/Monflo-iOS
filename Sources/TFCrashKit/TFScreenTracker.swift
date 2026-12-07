@@ -37,6 +37,11 @@ public enum TFScreenTracker {
         "SwiftUI.", "UIInputWindowController", "UICompatibilityInputViewController",
     ]
 
+    /// The SDK's own controllers. The QA bubble's overlay appears in a window of its own over the
+    /// app; reporting it would put a fake screen between two real ones in breadcrumbs, screen
+    /// keys and product analytics paths. Exact names, not a `TF` prefix: host apps use it too.
+    private static let ignoredClassNames: Set<String> = ["TFQaOverlayViewController"]
+
     /// Installs the hook. Idempotent, and safe to call before the core is started.
     public static func start(core: TFCrashCore) {
         self.core = core
@@ -82,8 +87,15 @@ public enum TFScreenTracker {
         flutterRoute: String?
     ) -> String? {
         if isFlutterHost, let flutterRoute { return flutterRoute }
-        guard !ignoredClassPrefixes.contains(where: className.hasPrefix) else { return nil }
+        guard !ignoredClassPrefixes.contains(where: className.hasPrefix),
+              !ignoredClassNames.contains(className) else { return nil }
         return className
+    }
+
+    /// A keyboard or text-effects window, or the SDK's QA overlay.
+    static func isOverlayWindow(_ window: UIWindow?) -> Bool {
+        guard let window else { return false }
+        return window is TFQaOverlayWindow || TFUsageTapInfo.isKeyboardWindow(window)
     }
 
     /// Whether [controller] is, or directly contains, a Flutter view controller.
@@ -106,14 +118,78 @@ public enum TFScreenTracker {
     /// Called from the swizzled implementation.
     static func report(_ controller: UIViewController) {
         guard let core, core.isStarted else { return }
+        // The keyboard's controllers (`TUIEmojiSearchInputViewController`, …) and the QA overlay
+        // appear in windows of their own above the app: they are never the app's screen.
+        guard !isOverlayWindow(controller.viewIfLoaded?.window) else { return }
 
-        guard let name = resolveScreenName(
+        let flutterHost = isFlutterHost(controller)
+        let fallback = resolveScreenName(
             className: String(describing: type(of: controller)),
-            isFlutterHost: isFlutterHost(controller),
+            isFlutterHost: flutterHost,
             flutterRoute: flutterRoute
-        ) else { return }
-
+        )
+        let name: String?
+        if !flutterHost && isSwiftUIHost(controller) {
+            // A `monfloScreen` name wins over the hosting controller; without one, the rule above
+            // stands exactly as before (a generic `UIHostingController<…>` reports nothing).
+            name = explicitLock.tfLocked { explicit.hostingAppeared(fallback: fallback) }
+        } else {
+            guard let fallback else { return }
+            name = explicitLock.tfLocked { explicit.hostAppeared(fallback) }
+        }
+        guard let name else { return }
         core.setCurrentScreen(name)
+    }
+
+    // MARK: - Explicit names (`View.monfloScreen`)
+
+    private nonisolated(unsafe) static var explicit = TFScreenNameStack()
+    private static let explicitLock = NSLock()
+
+    /// Pushes a SwiftUI screen name; returns the token to pop it with. Blank names push nothing.
+    static func pushExplicit(_ name: String) -> Int {
+        let clean = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+        guard !clean.isEmpty else { return 0 }
+        let (token, current) = explicitLock.tfLocked { () -> (Int, String?) in
+            let token = explicit.push(clean)
+            return (token, explicit.current)
+        }
+        reportExplicit(current)
+        return token
+    }
+
+    static func popExplicit(_ token: Int) {
+        guard token > 0 else { return }
+        let current: String?? = explicitLock.tfLocked {
+            explicit.pop(token) ? .some(explicit.current) : .none
+        }
+        // Nothing to restore: keep the last name, so a denylist keeps matching the screen that was
+        // last shown (fails closed).
+        if case .some(let name) = current { reportExplicit(name) }
+    }
+
+    private static func reportExplicit(_ name: String?) {
+        guard let name, let core, core.isStarted else { return }
+        core.setCurrentScreen(name)
+    }
+
+    /// Whether [controller] is a SwiftUI hosting controller (`UIHostingController`, a subclass of
+    /// it, or SwiftUI's own internal hosting controllers such as the navigation stack's).
+    static func isSwiftUIHost(_ controller: UIViewController) -> Bool {
+        var current: AnyClass? = type(of: controller)
+        while let cls = current, cls != UIViewController.self {
+            let name = NSStringFromClass(cls)
+            if name.contains("HostingController") || name.hasPrefix("_TtGC7SwiftUI") || name.hasPrefix("_TtC7SwiftUI")
+                || name.hasPrefix("SwiftUI.") {
+                return true
+            }
+            current = class_getSuperclass(cls)
+        }
+        return false
+    }
+
+    static func resetExplicitForTesting() {
+        explicitLock.tfLocked { explicit = TFScreenNameStack() }
     }
 }
 
@@ -123,5 +199,14 @@ private extension UIViewController {
     @objc func tf_crash_viewDidAppear(_ animated: Bool) {
         tf_crash_viewDidAppear(animated)
         TFScreenTracker.report(self)
+    }
+}
+
+private extension NSLock {
+    /// `NSLocking.withLock` needs iOS 16; this package supports 14.
+    func tfLocked<T>(_ body: () -> T) -> T {
+        lock()
+        defer { unlock() }
+        return body()
     }
 }

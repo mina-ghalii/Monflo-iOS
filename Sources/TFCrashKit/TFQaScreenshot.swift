@@ -200,7 +200,17 @@ public enum TFQaScreenshot {
             .compactMap { $0 as? UIWindowScene }
             .filter { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }
             .flatMap(\.windows)
-            .filter { !($0 is TFQaOverlayWindow) && !$0.isHidden && $0.alpha > 0.01 }
+            .filter(isCapturable)
             .sorted { $0.windowLevel.rawValue < $1.windowLevel.rawValue }
+    }
+
+    /// Shown, and not one of ours or the keyboard's.
+    ///
+    /// The keyboard windows matter beyond privacy (keystroke pop-ups): once any keyboard has been
+    /// shown, iOS keeps a full-screen `UITextEffectsWindow` above the app, and `drawHierarchy`
+    /// renders it as opaque black. Drawing it painted every later screenshot solid black.
+    static func isCapturable(_ window: UIWindow) -> Bool {
+        !(window is TFQaOverlayWindow) && !TFUsageTapInfo.isKeyboardWindow(window)
+            && !window.isHidden && window.alpha > 0.01
     }
 }

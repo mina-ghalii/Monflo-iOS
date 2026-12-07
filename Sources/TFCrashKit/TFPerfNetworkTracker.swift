@@ -19,8 +19,10 @@ import ObjectiveC
 ///
 /// What is recorded: the method, the URL without query, fragment or credentials (the shared core
 /// templates the path), the status code, and resume → completion. Cancelled tasks are not
-/// recorded — a cancellation is the app's decision, not a network outcome. Requests the QA
-/// interceptor re-issues internally are skipped so a recorded request is not counted twice.
+/// timed — a cancellation is the app's decision, not a network outcome. An untimed or cancelled
+/// request in a collecting session is still noted (`perfNoteRequest`), so the session's use of
+/// the endpoint is counted once. Requests the QA interceptor re-issues internally are skipped so
+/// a recorded request is not counted twice.
 enum TFPerfNetworkTracker {
 
     private nonisolated(unsafe) static var installed = false
@@ -69,12 +71,19 @@ enum TFPerfNetworkTracker {
               let url = request.url,
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
               !TFQaURLProtocol.isInternalRequest(request),
-              let bridge = TFPerfMonitor.bridge,
-              bridge.perfShouldMeasureRequest(),
-              let metadataURL = metadataURL(url)
+              let bridge = TFPerfMonitor.bridge
         else { return }
 
         let method = request.httpMethod ?? "GET"
+        guard bridge.perfShouldMeasureRequest() else {
+            // Not timed, but this session still called the endpoint (API sunset). Skipped in
+            // sessions that don't collect, which is most of them.
+            if bridge.perfIsCollecting, let metadataURL = metadataURL(url) {
+                bridge.perfNoteRequest(method: method, url: metadataURL)
+            }
+            return
+        }
+        guard let metadataURL = metadataURL(url) else { return }
         let started = CFAbsoluteTimeGetCurrent()
         let observation = task.observe(\.state, options: [.new]) { task, _ in
             guard task.state == .completed else { return }
@@ -92,7 +101,11 @@ enum TFPerfNetworkTracker {
         observation.invalidate()
         objc_setAssociatedObject(task, &observationKey, NSNull(), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
 
-        if let error = task.error as? URLError, error.code == .cancelled { return }
+        if let error = task.error as? URLError, error.code == .cancelled {
+            // A cancellation is the app's decision, so no timing; the endpoint was still called.
+            TFPerfMonitor.bridge?.perfNoteRequest(method: method, url: url)
+            return
+        }
         let status = task.error == nil ? ((task.response as? HTTPURLResponse)?.statusCode ?? 0) : 0
         let durationMs = Int64(max(0, CFAbsoluteTimeGetCurrent() - started) * 1000)
         TFPerfMonitor.bridge?.perfRecordNetwork(method: method, url: url, statusCode: status, durationMs: durationMs)

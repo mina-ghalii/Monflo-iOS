@@ -33,6 +33,14 @@ public protocol TFPerfBridge: AnyObject {
     func perfRecordHang(durationMs: Int64)
     /// `statusCode` 0 means a transport failure (no HTTP response).
     func perfRecordNetwork(method: String, url: String, statusCode: Int, durationMs: Int64)
+    /// A request that wasn't timed (or was cancelled): counts this session's use of its endpoint,
+    /// once per session. `url` is `scheme://host/path`, as for `perfRecordNetwork`.
+    func perfNoteRequest(method: String, url: String)
+}
+
+extension TFPerfBridge {
+    /// Bridges built before endpoint session counts simply don't count them.
+    public func perfNoteRequest(method: String, url: String) {}
 }
 
 /// App starts, screen TTID, frames and hangs on iOS. Network timing is `TFPerfNetworkTracker`.

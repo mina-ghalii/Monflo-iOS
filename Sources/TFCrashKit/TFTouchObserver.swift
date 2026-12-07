@@ -69,6 +69,7 @@ public final class TFTouchObserver: NSObject {
             y: Float(location.y),
             target: targetLabel
         )
+        reportUsageTap(location: location, target: target, window: window)
         let sequence = captureFrame(window: window, trigger: .tap, touch: touch)
         core.leaveTapBreadcrumb(target: targetLabel, frameSequence: sequence)
 
@@ -160,6 +161,46 @@ public final class TFTouchObserver: NSObject {
             orientation: window.bounds.width > window.bounds.height ? "landscape" : "portrait",
             touch: touch
         )
+    }
+
+    /// Hands the tap to product analytics (docs/PRODUCT_ANALYTICS_PLAN.md §3.3).
+    ///
+    /// The element is the nearest `accessibilityIdentifier` only — never a class-name fallback,
+    /// which would turn every unlabelled view into a key. Coordinates are dropped on text inputs,
+    /// secure fields, `maskedViews` matches, `monfloMasked()` regions, keyboard windows, and
+    /// Flutter surfaces Dart doesn't cover. Dead tap = nothing on the path takes taps; unknown
+    /// inside SwiftUI and Flutter.
+    private func reportUsageTap(location: CGPoint, target: UIView?, window: UIWindow) {
+        guard let usage = core as? TFUsageBridge, usage.usageIsCollecting else { return }
+        let info = TFUsageTapInfo.inspect(
+            target,
+            window: window,
+            maskedViews: qaBridge?.qaMaskedViews ?? [],
+            inMarkedRegion: TFSwiftUIMasking.covers(location, in: window),
+            swiftUIMasksMarked: TFSwiftUIMasking.masksMarked
+        )
+        if info.flutter && usage.usageFlutterReportsTaps { return }
+        let size = window.bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+        usage.usageRecordTap(
+            elementId: accessibilityIdentifier(for: target),
+            x: Float(location.x),
+            y: Float(location.y),
+            normalizedX: Float(location.x / size.width),
+            normalizedY: Float(location.y / size.height),
+            landscape: size.width > size.height,
+            coordinatesAllowed: !info.sensitive && !info.flutter,
+            interactive: info.interactive
+        )
+    }
+
+    private func accessibilityIdentifier(for view: UIView?) -> String? {
+        var current = view
+        while let candidate = current {
+            if let identifier = candidate.accessibilityIdentifier, !identifier.isEmpty { return identifier }
+            current = candidate.superview
+        }
+        return nil
     }
 
     /// Walks up from the hit view to the nearest ancestor with an accessibility identifier.

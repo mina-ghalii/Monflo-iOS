@@ -14,7 +14,7 @@
 //      returning an object. You cannot `switch` over them and they have no `rawValue`; compare
 //      with `===` or read `.name`.
 //   2. **Kotlin default arguments do not survive to Objective-C.** Every initialiser parameter
-//      is required, so `TFCrashConfig(...)` here spells out all twenty-one.
+//      is required, so `TFCrashConfig(...)` here spells out all twenty-three.
 //   3. **The Kotlin class `Monflo` shadows the module of the same name**, so
 //      `Monflo.SomeType` will not resolve. TFCrashKit's mirror types therefore
 //      carry a `TFKit` prefix where they would otherwise collide, and unqualified names
@@ -256,6 +256,54 @@ extension TFKotlinCoreBridge: TFPerfBridge {
             durationMs: durationMs
         )
     }
+
+    public func perfNoteRequest(method: String, url: String) {
+        TFPerformance.shared.noteRequest(method: method, url: url)
+    }
+}
+
+// MARK: - Product analytics
+
+/// The core bridge is also the analytics bridge, so `TFTouchObserver` finds it with
+/// `core as? TFUsageBridge`. Every rule (consent, sampling, denylist, caps, rage taps, funnels)
+/// is in the shared `TFUsage`.
+extension TFKotlinCoreBridge: TFUsageBridge {
+
+    public var usageIsCollecting: Bool { TFUsage.shared.isCollecting }
+
+    public var usageFlutterReportsTaps: Bool { TFUsage.shared.flutterReportsTaps }
+
+    public var usageHeatmapsEnabled: Bool { TFUsage.shared.heatmapsEnabled }
+
+    public func usageSetFlutterReportsTaps(_ value: Bool) {
+        TFUsage.shared.flutterReportsTaps = value
+    }
+
+    public func usageTrack(_ name: String) {
+        Monflo.shared.track(name: name)
+    }
+
+    public func usageRecordTap(
+        elementId: String?,
+        x: Float,
+        y: Float,
+        normalizedX: Float,
+        normalizedY: Float,
+        landscape: Bool,
+        coordinatesAllowed: Bool,
+        interactive: Bool?
+    ) {
+        TFUsage.shared.recordTap(
+            elementId: elementId,
+            xPt: x,
+            yPt: y,
+            normalizedX: normalizedX,
+            normalizedY: normalizedY,
+            landscape: landscape,
+            coordinatesAllowed: coordinatesAllowed,
+            interactive: interactive.map { KotlinBoolean(bool: $0) }
+        )
+    }
 }
 
 /// Depth-first translation of the node tree.
@@ -495,7 +543,7 @@ public enum TFCrashIOS {
     /// Builds a `TFCrashConfig`.
     ///
     /// A convenience wrapper because Kotlin default arguments are lost in the Objective-C
-    /// interop: the generated initialiser requires all twenty-one parameters, and spelling them
+    /// interop: the generated initialiser requires all twenty-three parameters, and spelling them
     /// out at every call site is how one of them silently ends up wrong.
     public static func makeConfig(
         endpoint: String,
@@ -518,7 +566,9 @@ public enum TFCrashIOS {
         qaBaseUrl: String? = nil,
         debugLogging: Bool = false,
         performanceEnabled: Bool = true,
-        performanceSampleRate: Double = 1.0
+        performanceSampleRate: Double = 1.0,
+        analyticsEnabled: Bool = true,
+        analyticsSampleRate: Double = 1.0
     ) -> TFCrashConfig {
         TFCrashConfig(
             endpoint: endpoint,
@@ -541,7 +591,9 @@ public enum TFCrashIOS {
             qaBaseUrl: qaBaseUrl,
             debugLogging: debugLogging,
             performanceEnabled: performanceEnabled,
-            performanceSampleRate: performanceSampleRate
+            performanceSampleRate: performanceSampleRate,
+            analyticsEnabled: analyticsEnabled,
+            analyticsSampleRate: analyticsSampleRate
         )
     }
 
@@ -647,6 +699,17 @@ public enum TFCrashIOS {
         TFQaIos.shared.setUnlocked(unlocked: unlocked)
     }
 
+    /// Declares that every sensitive SwiftUI view in the app is marked with `.monfloMasked()`.
+    ///
+    /// The capture config's `maskedViews` names can only match UIKit views. Until this is set, a
+    /// tap on a SwiftUI screen keeps no heatmap coordinates whenever `maskedViews` has entries
+    /// (the SDK can't tell what they would have hidden there), so SwiftUI apps get no heatmaps.
+    /// Set it once you have marked signature pads, card fields, document previews and the like;
+    /// taps inside a marked view still keep no coordinates. UIKit views are unaffected.
+    public static func setSwiftUIMasksMarked(_ marked: Bool) {
+        TFSwiftUIMasking.masksMarked = marked
+    }
+
     /// Re-reads the QA policy. Called automatically on foreground; exposed for a host that wants
     /// the kill switch to take effect sooner than that.
     public static func refreshQaPolicy() {
@@ -658,6 +721,12 @@ public enum TFCrashIOS {
     /// once per screen load, from any thread.
     public static func reportFullyDrawn(_ screen: String) {
         Monflo.shared.reportFullyDrawn(screen: screen)
+    }
+
+    /// Counts a product event such as `load_accepted`. The name must match
+    /// `^[a-z][a-z0-9_]{1,47}$`; anything else is dropped. No properties, by design.
+    public static func track(_ name: String) {
+        Monflo.shared.track(name: name)
     }
 
     /// Adds the QA network interceptor to a session configuration the host builds itself.

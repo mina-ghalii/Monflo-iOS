@@ -148,4 +148,16 @@ public protocol TFCrashCore: AnyObject {
 
     func onForeground()
     func onBackground()
+
+    /// The network path changed; `TFHostInfo`'s network fields already hold the new state.
+    ///
+    /// Called on the network monitor's queue. The core must re-read the host info here: it only
+    /// copies it once at start, which is before the monitor's first answer, so without this the
+    /// core thinks the device is on a metered network for the whole process and the
+    /// unmetered-only upload policy holds every report back.
+    func onNetworkChange()
+}
+
+public extension TFCrashCore {
+    func onNetworkChange() {}
 }

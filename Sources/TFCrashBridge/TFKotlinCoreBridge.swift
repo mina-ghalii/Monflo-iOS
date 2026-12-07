@@ -169,6 +169,14 @@ public final class TFKotlinCoreBridge: TFCrashCore {
 
     public func onBackground() { Monflo.shared.onBackground() }
 
+    /// Copies the new network state into the core, then drains the outbox: a report queued while
+    /// the network was unknown or metered goes out as soon as an unmetered path appears, not at
+    /// the next launch.
+    public func onNetworkChange() {
+        TFCrashIOS.syncHostInfo()
+        Monflo.shared.flush()
+    }
+
     // MARK: - Enum translation
 
     static func nowMs() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }

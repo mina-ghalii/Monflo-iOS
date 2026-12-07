@@ -305,7 +305,7 @@ public final class TFCrashBootstrap {
     }
 
     private func startNetworkMonitor() {
-        pathMonitor.pathUpdateHandler = { path in
+        pathMonitor.pathUpdateHandler = { [weak self] path in
             TFHostInfo.networkAvailable = path.status == .satisfied
             // `isExpensive` covers cellular and personal hotspot — exactly the connections a
             // driver pays for, which is what the unmetered-only upload policy is about.
@@ -316,6 +316,9 @@ public final class TFCrashBootstrap {
                 if path.usesInterfaceType(.wiredEthernet) { return "ethernet" }
                 return path.status == .satisfied ? "other" : nil
             }()
+            // The first answer arrives after start() has returned, so the core has to be told:
+            // it would otherwise keep the "metered" it was given at launch and never upload.
+            self?.core.onNetworkChange()
         }
         pathMonitor.start(queue: monitorQueue)
     }

@@ -16,7 +16,9 @@ import UIKit
 /// Text inputs, secure fields and every `maskedViews` match are filled with an opaque block
 /// **inside the render**, before the image exists as a bitmap anyone else can read, let alone
 /// as a JPEG. The rectangles come from a geometry-only walk
-/// (`TFUIKitWireframeSerializer.pixelMaskRects`) taken in the same main-thread turn.
+/// (`TFUIKitWireframeSerializer.pixelMaskRects`) taken in the same main-thread turn, once before
+/// the windows are drawn and once after: an animation moves on while they are, and each mask covers
+/// both places and the path between.
 ///
 /// A `FlutterView`'s widgets are invisible to that walk. When one is on screen the Flutter plugin
 /// is asked for its rectangles; if it does not answer in time, or no plugin is installed, **the
@@ -80,7 +82,7 @@ public enum TFQaScreenshot {
         let (nativeMasks, flutterSurfaces) = maskRects(in: windows, rules: rules)
         let finish: ([CGRect]) -> Void = { masks in
             guard let image = render(
-                windows: windows, reference: reference, masks: masks,
+                windows: windows, reference: reference, rules: rules, masks: masks, asked: flutterSurfaces,
                 scaleFactor: scaleFactor, maxDimension: maxDimension
             ) else {
                 completion(nil)
@@ -143,7 +145,7 @@ public enum TFQaScreenshot {
         for window in windows {
             let found = TFUIKitWireframeSerializer.pixelMaskRects(in: window, rules: rules)
             let origin = window.frame.origin
-            masks += found.masks.map { $0.offsetBy(dx: origin.x, dy: origin.y) }
+            masks += (found.masks + found.movingFlutterSurfaces).map { $0.offsetBy(dx: origin.x, dy: origin.y) }
             flutter += found.flutterSurfaces.map { $0.offsetBy(dx: origin.x, dy: origin.y) }
         }
         return (masks, flutter)
@@ -154,7 +156,9 @@ public enum TFQaScreenshot {
     private static func render(
         windows: [UIWindow],
         reference: UIWindow,
+        rules: TFQaPixelMaskRules,
         masks: [CGRect],
+        asked: [CGRect],
         scaleFactor: CGFloat,
         maxDimension: CGFloat
     ) -> (image: UIImage, scale: CGFloat, regions: Int)? {
@@ -173,7 +177,11 @@ public enum TFQaScreenshot {
         format.scale = scale
         format.opaque = true
 
-        let regions = TFQaPixelMaskRules.imageRects(masks, scale: 1, imageSize: bounds.size)
+        // Read again here: waiting for Dart's answer may have taken several frames.
+        let (before, surfaces) = maskRects(in: windows, rules: rules)
+        // A Flutter surface that came up meanwhile is one nobody answered for.
+        let unanswered = surfaces.filter { !asked.contains($0) }
+        var regions: [CGRect] = []
         let renderer = UIGraphicsImageRenderer(bounds: bounds, format: format)
         let image = renderer.image { context in
             UIColor.systemBackground.setFill()
@@ -184,10 +192,31 @@ public enum TFQaScreenshot {
                 window.drawHierarchy(in: window.frame, afterScreenUpdates: true)
             }
             // The masks, inside the same render: the unmasked image never exists outside it.
+            let after = maskRects(in: windows, rules: rules).0
+            regions = pixelAligned(sweptMasks(masks, before, after) + unanswered, scale: scale, size: bounds.size)
             TFQaPixelMaskRules.fillColor.setFill()
             for region in regions { context.fill(region) }
         }
         return (image, scale, regions.count)
+    }
+
+    /// Points in, points out, grown outwards to the image's own pixels. A video frame has fewer
+    /// pixels than points, and a mask ending inside one would leave it half unmasked.
+    static func pixelAligned(_ masks: [CGRect], scale: CGFloat, size: CGSize) -> [CGRect] {
+        let image = CGSize(width: ceil(size.width * scale), height: ceil(size.height * scale))
+        return TFQaPixelMaskRules.imageRects(masks, scale: scale, imageSize: image).map {
+            CGRect(
+                x: $0.minX / scale, y: $0.minY / scale, width: $0.width / scale, height: $0.height / scale
+            )
+        }
+    }
+
+    /// The masks read around a render. When both reads found the same regions, each pair becomes
+    /// one rectangle covering the path between them; otherwise every rectangle read is kept.
+    static func sweptMasks(_ asked: [CGRect], _ before: [CGRect], _ after: [CGRect]) -> [CGRect] {
+        if asked == before, before == after { return asked }
+        let swept = before.count == after.count ? zip(before, after).map { $0.union($1) } : before + after
+        return asked + swept
     }
 
     /// Windows worth drawing, back to front.

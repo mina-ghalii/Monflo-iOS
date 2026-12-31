@@ -301,33 +301,65 @@ public enum TFUIKitWireframeSerializer {
 
     // MARK: - Pixel masking
 
+    /// Past these the walk stops looking and masks what it has not looked at. Far above any real
+    /// screen; SwiftUI alone nests views deeper than the wireframe's own limit.
+    private static let maxMaskDepth = 200
+    private static let maxMaskNodes = 20_000
+
     /// What a QA screenshot must paint over in `window`, in that window's coordinates.
     ///
-    /// Geometry only, the same visibility and identity rules as the wireframe walk above, so a
-    /// field the replay treats as an input is the field the screenshot blocks out. Flutter
-    /// surfaces are reported separately: their widgets are invisible to a UIKit walk and need
-    /// Dart's own answer. Main thread, immediately before the render, so both describe one frame.
-    public static func pixelMaskRects(
+    /// Geometry only, the same identity rules as the wireframe walk above, so a field the replay
+    /// treats as an input is the field the screenshot blocks out. Flutter surfaces are reported
+    /// separately: their widgets are invisible to a UIKit walk and need Dart's own answer. Main
+    /// thread, in the same turn as the render.
+    ///
+    /// Unlike the wireframe walk, every doubt here is settled by masking:
+    /// - **Animations.** A view's frame is where its animation *ends*; the render draws where it is
+    ///   *now*. Each rectangle covers both and everything between (see `coveringRect`).
+    /// - **Fades.** A view fading out already reports alpha 0 while it is still on screen, so it
+    ///   counts as visible until its layer is transparent too.
+    /// - **Zero-sized containers** still draw their children, so the walk goes through them.
+    /// - **A tree past the limits** is masked where the walk stopped.
+    static func pixelMaskRects(
         in window: UIView,
-        rules: TFQaPixelMaskRules
-    ) -> (masks: [CGRect], flutterSurfaces: [CGRect]) {
+        rules: TFQaPixelMaskRules,
+        maxDepth: Int = maxMaskDepth,
+        maxNodes: Int = maxMaskNodes
+    ) -> (masks: [CGRect], flutterSurfaces: [CGRect], movingFlutterSurfaces: [CGRect]) {
         var masks: [CGRect] = []
         var flutter: [CGRect] = []
+        var movingFlutter: [CGRect] = []
         var visited = 0
 
+        func mask(_ view: UIView) {
+            let rect = coveringRect(of: view, in: window)
+            if rect.width > 0, rect.height > 0 { masks.append(rect) }
+        }
+
         func visit(_ view: UIView, depth: Int) {
-            guard isVisible(view), depth <= maxDepth else { return }
+            guard isDrawn(view) else { return }
             visited += 1
-            guard visited <= maxNodes * 2 else { return }
+            guard visited <= maxNodes else {
+                if visited == maxNodes + 1 { masks.append(window.bounds) }
+                return
+            }
 
             let className = String(describing: type(of: view))
             if className.hasPrefix("FlutterView") {
-                flutter.append(view.convert(view.bounds, to: window))
+                let rect = coveringRect(of: view, in: window)
+                guard rect.width > 0, rect.height > 0 else { return }
+                // Dart answers in the surface's own coordinates, which a moving surface has no
+                // single place for: it is masked whole until it settles.
+                if rect == view.convert(view.bounds, to: window) {
+                    flutter.append(rect)
+                } else {
+                    movingFlutter.append(rect)
+                }
                 return
             }
 
             if view is TFMonfloMaskView {
-                masks.append(view.convert(view.bounds, to: window))
+                mask(view)
                 return
             }
 
@@ -341,14 +373,44 @@ public enum TFUIKitWireframeSerializer {
                 isSecure: isSecure
             ) {
                 // A masked view covers its children; nothing beneath it is left to find.
-                masks.append(view.convert(view.bounds, to: window))
+                mask(view)
+                return
+            }
+            guard depth < maxDepth else {
+                if !view.subviews.isEmpty { mask(view) }
                 return
             }
             for subview in view.subviews { visit(subview, depth: depth + 1) }
         }
 
         visit(window, depth: 0)
-        return (masks, flutter)
+        return (masks, flutter, movingFlutter)
+    }
+
+    /// Where `view` is, was a moment ago and is going, as one rectangle in `window`.
+    static func coveringRect(of view: UIView, in window: UIView) -> CGRect {
+        let settled = view.convert(view.bounds, to: window)
+        guard let shown = view.layer.presentation(), let root = window.layer.presentation() else {
+            return settled
+        }
+        return coveringRect(settled: settled, shown: shown.convert(shown.bounds, to: root))
+    }
+
+    /// Both rectangles and the path between them; exactly `settled` when nothing moves (layer
+    /// geometry comes back a rounding error apart).
+    static func coveringRect(settled: CGRect, shown: CGRect) -> CGRect {
+        guard shown.minX.isFinite, shown.minY.isFinite, shown.width.isFinite, shown.height.isFinite else {
+            return settled
+        }
+        let still = abs(shown.minX - settled.minX) < 0.5 && abs(shown.minY - settled.minY) < 0.5
+            && abs(shown.maxX - settled.maxX) < 0.5 && abs(shown.maxY - settled.maxY) < 0.5
+        return still ? settled : settled.union(shown)
+    }
+
+    /// Whether any of `view` can be in the picture, its current animation included.
+    private static func isDrawn(_ view: UIView) -> Bool {
+        guard !view.isHidden else { return false }
+        return view.alpha > 0.01 || CGFloat(view.layer.presentation()?.opacity ?? 0) > 0.01
     }
 
     /// The class and its superclasses, up to (not including) `UIView`.

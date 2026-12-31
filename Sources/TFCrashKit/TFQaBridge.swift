@@ -1,6 +1,6 @@
 import Foundation
 
-/// What the bubble should be showing. Mirrors `TFKitQaState` in the shared Kotlin core.
+/// What the recorder is doing. Mirrors `TFKitQaState` in the shared Kotlin core.
 public enum TFKitQaState: String {
     case unavailable
     case idle
@@ -60,7 +60,7 @@ public struct TFQaHttpExchange {
     }
 }
 
-/// Told when the recorder's state changes, so the bubble can redraw.
+/// Told when the recorder's state changes, so the QA menu can follow.
 public protocol TFQaObserver: AnyObject {
     func qaStateChanged(_ state: TFKitQaState)
     /// The portal URL for the recording that just started.
@@ -84,19 +84,30 @@ public extension TFQaObserver {
     func qaRecordingNoticeRequested(_ message: String) {}
 }
 
+/// What sending a user report did. Mirrors `TFUserReportResult` in the shared Kotlin core.
+public enum TFKitUserReportResult: String {
+    case sent
+    /// Another report went out moments ago.
+    case tooSoon = "too_soon"
+    /// The server has shake to report off for this app and environment.
+    case disabled
+    /// No consent to crash reports, or the draft was already answered.
+    case notAllowed = "not_allowed"
+}
+
 /// The QA half of the shared core, as this package needs it.
 ///
 /// Separate from `TFCrashCore` rather than bolted onto it, for the same reason that package has
 /// no Kotlin dependency at all: a host that does not want QA mode should be able to adopt
 /// TFCrashKit without implementing any of this, and `TFCrashBootstrap` treats a nil bridge as
-/// "no bubble" rather than as an error.
+/// "no QA menu" rather than as an error.
 public protocol TFQaBridge: AnyObject {
     var qaState: TFKitQaState { get }
     var qaCapturesScreenshots: Bool { get }
     var qaCapturesFrames: Bool { get }
 
-    /// Whether the bubble should be on screen. **Not** "is recording": an automatic
-    /// `whole_session` recording on a production build records with no bubble at all.
+    /// Whether a shake may open the QA menu. **Not** "is recording": an automatic
+    /// `whole_session` recording on a production build records with no menu at all.
     var qaIsAvailable: Bool { get }
 
     /// The capture config's `maskedViews`. Text inputs and secure fields are masked regardless.
@@ -104,6 +115,9 @@ public protocol TFQaBridge: AnyObject {
 
     /// Epoch millis the running recording started at; 0 when nothing is recording.
     var qaRecordingStartedAtMs: Int64 { get }
+
+    /// One line for the menu: what a recording started now would hold.
+    var qaRecordingSummary: String { get }
 
     /// The portal link for the current or most recent recording (the server's `ready`).
     var qaPortalURL: String? { get }
@@ -122,6 +136,11 @@ public protocol TFQaBridge: AnyObject {
     )
 
     func qaRecordNetwork(_ exchange: TFQaHttpExchange)
+
+    /// W3C trace headers to set on a request before it is sent during a recording (`traceparent`,
+    /// `baggage`), so the recorded exchange and the backend's log lines share one trace id. Empty
+    /// for hosts outside the environment's `tracePropagationHosts`. See docs/BACKEND_LOGS_PLAN.md.
+    func qaTraceHeaders(url: String, traceparent: String?, baggage: String?) -> [String: String]
 
     func qaRecordLog(level: String, tag: String?, message: String)
 
@@ -152,10 +171,38 @@ public protocol TFQaBridge: AnyObject {
         orientation: String?,
         touch: TFTouch?
     )
+
+    // Shake to report. These have defaults below, but must stay declared here: a member that
+    // exists only in the extension is called statically, so the default would always win.
+
+    /// Whether a shake should open the report dialog: the server's switch and consent.
+    var qaUserReportsEnabled: Bool { get }
+
+    /// The sentence under the dialog's text field, saying what Send sends.
+    var qaUserReportDisclosure: String { get }
+
+    /// Freezes the report window at the shake. The draft id to answer with, or nil when off.
+    func qaBeginUserReport() -> String?
+
+    /// Send: files the draft with what the person typed.
+    func qaSubmitUserReport(draftId: String, description: String) -> TFKitUserReportResult
+
+    /// Cancel: drops the draft; nothing is sent.
+    func qaDiscardUserReport(draftId: String)
 }
 
 public extension TFQaBridge {
     var qaIsRecording: Bool { qaState == .recording || qaState == .starting }
+
+    // Shake to report is off for a bridge that predates it.
+    var qaUserReportsEnabled: Bool { false }
+    var qaUserReportDisclosure: String { "" }
+    func qaBeginUserReport() -> String? { nil }
+    func qaSubmitUserReport(draftId: String, description: String) -> TFKitUserReportResult { .notAllowed }
+    func qaDiscardUserReport(draftId: String) {}
+
+    /// No trace propagation, for a bridge that predates it.
+    func qaTraceHeaders(url: String, traceparent: String?, baggage: String?) -> [String: String] { [:] }
 
     /// A manual screenshot — a person pressed the button.
     func qaRecordScreenshot(

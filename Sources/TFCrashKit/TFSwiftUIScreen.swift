@@ -1,3 +1,4 @@
+import QuartzCore
 import SwiftUI
 
 public extension View {
@@ -29,10 +30,13 @@ public extension View {
 struct TFMonfloScreenModifier: ViewModifier {
     let name: String
     @State private var token: Int?
+    @State private var load = TFSwiftUIScreenLoad()
 
     func body(content: Content) -> some View {
-        content
+        load.begin(name)
+        return content
             .onAppear {
+                load.appeared()
                 // SwiftUI can deliver onAppear twice without an onDisappear in between; never
                 // leave the first push behind.
                 if let token { TFScreenTracker.popExplicit(token) }
@@ -47,6 +51,28 @@ struct TFMonfloScreenModifier: ViewModifier {
                 TFScreenTracker.popExplicit(current)
                 token = TFScreenTracker.pushExplicit(newName)
             }
+    }
+}
+
+/// Times one SwiftUI screen's first load (`screen_ttid`). A reference, so that noting the start
+/// from `body` is not a state change and never makes SwiftUI evaluate the view again.
+final class TFSwiftUIScreenLoad {
+    private var asked = false
+    private var pending: (name: String, began: CFTimeInterval)?
+
+    /// First evaluation only: a screen shown again, or redrawn, is not being created.
+    func begin(_ name: String) {
+        guard !asked else { return }
+        asked = true
+        let clean = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+        guard !clean.isEmpty, let began = TFPerfMonitor.swiftUIScreenBegan(clean) else { return }
+        pending = (clean, began)
+    }
+
+    func appeared() {
+        guard let load = pending else { return }
+        pending = nil
+        TFPerfMonitor.swiftUIScreenAppeared(load.name, began: load.began)
     }
 }
 

@@ -111,7 +111,8 @@ enum TFPerfNetworkTracker {
         TFPerfMonitor.bridge?.perfRecordNetwork(method: method, url: url, statusCode: status, durationMs: durationMs)
     }
 
-    /// `scheme://host/path` — no query, fragment, credentials or port leave this function.
+    /// `scheme://host[:port]/path` — no query, fragment or credentials leave this function. The
+    /// port only lets the shared core recognise its own server; it is never part of a metric key.
     static func metadataURL(_ url: URL) -> String? {
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               components.host?.isEmpty == false else { return nil }
@@ -119,7 +120,6 @@ enum TFPerfNetworkTracker {
         components.fragment = nil
         components.user = nil
         components.password = nil
-        components.port = nil
         return components.string
     }
 }

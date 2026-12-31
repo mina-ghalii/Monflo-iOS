@@ -13,9 +13,9 @@ public struct TFCrashBootstrapOptions {
     /// `setCurrentScreen` itself — the redaction screen denylist depends on it.
     public let trackScreens: Bool
 
-    /// Show the QA bubble when the server arms QA mode for this app.
+    /// Let a shake open the QA menu when the server arms QA mode for this app.
     ///
-    /// On does **not** mean the bubble appears: it appears only when the server's per-app policy
+    /// On does **not** mean the menu opens: it opens only when the server's per-app policy
     /// says yes *and* the host has unlocked QA mode. This flag is the third switch, for a host
     /// that wants to be certain the code cannot run at all.
     public let enableQaMode: Bool
@@ -36,6 +36,12 @@ public struct TFCrashBootstrapOptions {
     /// `URLSessionTask.resume`; see `TFPerfNetworkTracker` for what it does and does not touch.
     public let trackNetworkPerformance: Bool
 
+    /// Listen for the shake gesture, which opens the QA menu for testers and "Report a problem" for
+    /// everyone else. On does not mean anything happens: the server's capture config decides per
+    /// app and environment, and both are off by default. Turn it off when the app uses the shake
+    /// gesture for something else; `TFShakeReporter.shared.show()` still opens the same thing.
+    public let shakeToReport: Bool
+
     public init(
         rootDirectory: String = TFCrashBootstrap.defaultRootDirectory(),
         installSignalHandlers: Bool = true,
@@ -45,7 +51,8 @@ public struct TFCrashBootstrapOptions {
         enableQaMode: Bool = true,
         interceptNetwork: Bool = true,
         trackPerformance: Bool = true,
-        trackNetworkPerformance: Bool = true
+        trackNetworkPerformance: Bool = true,
+        shakeToReport: Bool = true
     ) {
         self.rootDirectory = rootDirectory
         self.installSignalHandlers = installSignalHandlers
@@ -56,6 +63,7 @@ public struct TFCrashBootstrapOptions {
         self.interceptNetwork = interceptNetwork
         self.trackPerformance = trackPerformance
         self.trackNetworkPerformance = trackNetworkPerformance
+        self.shakeToReport = shakeToReport
     }
 }
 
@@ -74,7 +82,7 @@ public final class TFCrashBootstrap {
     private let options: TFCrashBootstrapOptions
     private let touchObserver: TFTouchObserver
     private let metricKit: TFMetricKitCollector
-    private var qaBubble: TFQaBubble?
+    private var qaMenu: TFQaMenu?
     private let pathMonitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "io.github.minaghalii.tfcrash.network")
 
@@ -84,7 +92,7 @@ public final class TFCrashBootstrap {
     private var armedSessionDirectory: String?
 
     /// - Parameter qaBridge: the QA half of the shared core. Pass nil to build without QA mode
-    ///   at all; the bubble, the interceptor and the screenshot path are then unreachable.
+    ///   at all; the QA menu, the interceptor and the screenshot path are then unreachable.
     /// - Parameter perfBridge: the performance half. Defaults to `core` when it conforms (the
     ///   Kotlin-backed bridge does); nil means no performance monitoring.
     public init(
@@ -150,6 +158,7 @@ public final class TFCrashBootstrap {
 
         touchObserver.start()
         startQaModeIfConfigured()
+        startShakeToReportIfConfigured()
         startPerformanceIfConfigured()
         observeLifecycle()
     }
@@ -196,15 +205,16 @@ public final class TFCrashBootstrap {
         metricKit.stop()
         TFQaURLProtocol.isRecording = false
         TFQaURLProtocol.sink = nil
+        TFQaURLProtocol.traceHeaders = nil
         qaBridge?.qaSetObserver(nil)
-        DispatchQueue.main.async { [qaBubble] in qaBubble?.teardown() }
+        DispatchQueue.main.async { [qaMenu] in qaMenu?.teardown() }
         pathMonitor.cancel()
         NotificationCenter.default.removeObserver(self)
     }
 
     // MARK: - QA mode
 
-    /// Wires the bubble and the network interceptor.
+    /// Wires the QA menu and the network interceptor.
     ///
     /// Note what is *not* here: any decision about whether QA mode is allowed. That answer comes
     /// from the server, through the bridge, and arrives asynchronously as a state change. All
@@ -222,14 +232,29 @@ public final class TFCrashBootstrap {
             TFQaURLProtocol.sink = { [weak qaBridge] exchange in
                 qaBridge?.qaRecordNetwork(exchange)
             }
+            TFQaURLProtocol.traceHeaders = { [weak qaBridge] request in
+                qaBridge?.qaTraceHeaders(
+                    url: request.url?.absoluteString ?? "",
+                    traceparent: request.value(forHTTPHeaderField: "traceparent"),
+                    baggage: request.value(forHTTPHeaderField: "baggage")
+                ) ?? [:]
+            }
         }
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            let bubble = TFQaBubble(bridge: qaBridge)
-            self.qaBubble = bubble
-            bubble.update(state: qaBridge.qaState)
+            let menu = TFQaMenu(bridge: qaBridge)
+            self.qaMenu = menu
+            TFShakeReporter.shared.install(menu: menu)
         }
+    }
+
+    /// Hooks the shake gesture. Whether a shake does anything is asked of the bridge at the time,
+    /// so a config that arrives later, or switches it off, takes effect without a relaunch.
+    private func startShakeToReportIfConfigured() {
+        guard let qaBridge else { return }
+        let listen = options.shakeToReport
+        DispatchQueue.main.async { TFShakeReporter.shared.install(bridge: qaBridge, listen: listen) }
     }
 
     /// App starts, screen TTID, frames, hangs and request timings. Collects nothing on its own —
@@ -367,6 +392,15 @@ public enum TFHostInfo {
     public nonisolated(unsafe) static var networkAvailable = true
     public nonisolated(unsafe) static var networkUnmetered = false
     public nonisolated(unsafe) static var isJailbroken = false
+
+    /// Whether this process runs under Xcode's debugger, which ends it with a kill.
+    public static var isDebuggerAttached: Bool {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var name: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+        guard sysctl(&name, 4, &info, &size, nil, 0) == 0 else { return false }
+        return info.kp_proc.p_flag & P_TRACED != 0
+    }
     public nonisolated(unsafe) static var screenWidth: Float?
     public nonisolated(unsafe) static var screenHeight: Float?
     public nonisolated(unsafe) static var screenDensity: Float?
@@ -438,27 +472,27 @@ enum TFJailbreakCheck {
 // MARK: - QA observation
 
 extension TFCrashBootstrap: TFQaObserver {
-    /// One observer, two jobs: redraw the bubble, and arm or disarm the network interceptor.
+    /// One observer, two jobs: update the QA menu, and arm or disarm the network interceptor.
     ///
     /// Both on the same transition, from the same callback, on purpose. Two observers of one
     /// state is two things that can disagree about it — and the disagreement worth avoiding here
-    /// is "the bubble says idle while the interceptor is still capturing request bodies".
+    /// is "the menu says idle while the interceptor is still capturing request bodies".
     public func qaStateChanged(_ state: TFKitQaState) {
         TFQaURLProtocol.isRecording = (state == .recording || state == .starting)
         DispatchQueue.main.async { [weak self] in
-            self?.qaBubble?.update(state: state)
+            self?.qaMenu?.update(state: state)
         }
     }
 
     public func qaPortalURL(_ url: String) {
         DispatchQueue.main.async { [weak self] in
-            self?.qaBubble?.showPortal(url)
+            self?.qaMenu?.showPortal(url)
         }
     }
 
     public func qaNotice(_ message: String) {
         DispatchQueue.main.async { [weak self] in
-            self?.qaBubble?.showNotice(message)
+            self?.qaMenu?.showNotice(message)
         }
     }
 
@@ -497,7 +531,7 @@ extension TFCrashBootstrap: TFQaObserver {
     public func qaRecordingNoticeRequested(_ message: String) {
         guard let bridge = qaBridge else { return }
         DispatchQueue.main.async {
-            TFQaBubble.presentRecordingNotice(message) { accepted in
+            TFQaMenu.presentRecordingNotice(message) { accepted in
                 bridge.qaAcknowledgeNotice(accepted)
             }
         }

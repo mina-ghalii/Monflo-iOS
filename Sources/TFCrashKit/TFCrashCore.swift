@@ -143,6 +143,9 @@ public protocol TFCrashCore: AnyObject {
     func setCurrentScreen(_ name: String?)
     func recordHandledError(type: String, message: String?, stack: String?)
 
+    /// An error from Dart code. `fatal` means nothing in the app caught it.
+    func recordDartError(type: String, message: String?, stack: String?, fatal: Bool)
+
     /// Reports a diagnostic recovered after the fact — a MetricKit payload, say.
     func recordPostMortem(type: String, message: String?, diagnostic: String?, timestampMs: Int64)
 

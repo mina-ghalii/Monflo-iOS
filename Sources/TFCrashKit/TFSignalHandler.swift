@@ -46,6 +46,8 @@ public enum TFSignalHandler {
     private nonisolated(unsafe) static var scratch =
         UnsafeMutablePointer<CChar>.allocate(capacity: scratchSize)
     private nonisolated(unsafe) static var installed = false
+    /// Set on entry: a second fault, inside the handler, must not write over the first one's record.
+    private nonisolated(unsafe) static var handling = false
 
     private static let maxFrames = 128
     private static let scratchSize = 64
@@ -62,12 +64,13 @@ public enum TFSignalHandler {
             open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o600)
         }
         guard recordFD >= 0 else {
-            NSLog("[TFCrash] could not open crash record at \(recordPath); native crashes will not be captured")
+            TFKitLog.write("Monflo [TFCrash] ERROR could not open the crash record; native crashes will not be captured")
             return
         }
 
         // backtrace() allocates on its first invocation. Do that here, not in the handler.
         _ = backtrace(frameBuffer, Int32(maxFrames))
+        TFCrashMessage.prepare()
 
         var action = CSigAction()
         action.__sigaction_u.__sa_sigaction = { signalNumber, info, context in
@@ -101,7 +104,7 @@ public enum TFSignalHandler {
             open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o600)
         }
         guard newFD >= 0 else {
-            NSLog("[TFCrash] could not re-arm crash record at \(recordPath); keeping the previous one")
+            TFKitLog.write("Monflo [TFCrash] ERROR could not re-arm the crash record; keeping the previous one")
             return
         }
 
@@ -129,7 +132,8 @@ public enum TFSignalHandler {
         info: UnsafeMutablePointer<__siginfo>?,
         context: UnsafeMutableRawPointer?
     ) {
-        if recordFD >= 0 {
+        if recordFD >= 0, !handling {
+            handling = true
             writeCString("v1\n")
 
             writeCString("sig=")
@@ -144,8 +148,12 @@ public enum TFSignalHandler {
             writeHex(UInt(bitPattern: info?.pointee.si_addr))
             writeCString("\n")
 
-            writeCString("time=")
-            writeInt(Int(time(nil)))
+            // Milliseconds: in whole seconds the crash could read as earlier than the tap that
+            // caused it. `clock_gettime` is async-signal-safe, like `time`.
+            var clock = timespec()
+            clock_gettime(CLOCK_REALTIME, &clock)
+            writeCString("ms=")
+            writeInt(clock.tv_sec * 1000 + clock.tv_nsec / 1_000_000)
             writeCString("\n")
 
             writeCString("frames\n")
@@ -162,6 +170,16 @@ public enum TFSignalHandler {
             // fsync rather than trusting the page cache: the process is about to be killed and
             // the kernel will not flush on our behalf.
             fsync(recordFD)
+
+            // Last, and after the sync: the record is complete without it. Only for the signals a
+            // runtime raises on purpose; for a bad access the text would be about something else.
+            if signalNumber == SIGTRAP || signalNumber == SIGABRT || signalNumber == SIGILL {
+                TFCrashMessage.withMessage { bytes, length in
+                    writeCString("message\n")
+                    _ = write(recordFD, bytes, length)
+                }
+                fsync(recordFD)
+            }
         }
 
         // Restore and re-raise so the default handler — and any other crash reporter that chained

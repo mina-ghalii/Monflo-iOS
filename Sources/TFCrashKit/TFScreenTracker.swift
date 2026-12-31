@@ -37,7 +37,7 @@ public enum TFScreenTracker {
         "SwiftUI.", "UIInputWindowController", "UICompatibilityInputViewController",
     ]
 
-    /// The SDK's own controllers. The QA bubble's overlay appears in a window of its own over the
+    /// The SDK's own controllers. The QA menu's overlay appears in a window of its own over the
     /// app; reporting it would put a fake screen between two real ones in breadcrumbs, screen
     /// keys and product analytics paths. Exact names, not a `TF` prefix: host apps use it too.
     private static let ignoredClassNames: Set<String> = ["TFQaOverlayViewController"]
@@ -55,7 +55,7 @@ public enum TFScreenTracker {
             UIViewController.self,
             #selector(UIViewController.tf_crash_viewDidAppear(_:))
         ) else {
-            NSLog("[TFCrash] could not install screen tracking; the redaction screen denylist will not match")
+            TFKitLog.write("Monflo [TFCrash] ERROR could not install screen tracking; the redaction screen denylist will not match")
             isInstalled = false
             return
         }

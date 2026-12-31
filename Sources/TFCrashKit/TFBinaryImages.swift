@@ -19,6 +19,11 @@ public struct TFKitBinaryImage: Codable {
     /// falls in a gap between mappings.
     public let size: UInt64
     public let arch: String?
+
+    func contains(_ address: UInt64) -> Bool {
+        guard let start = UInt64(base.dropFirst(2), radix: 16) else { return false }
+        return address >= start && address - start < size
+    }
 }
 
 /// Captures the loaded-image table.
@@ -32,6 +37,10 @@ public struct TFKitBinaryImage: Codable {
 /// after that point is rare in an app like TRANSFLO, and a missing late image degrades one frame
 /// rather than the whole report.
 public enum TFBinaryImages {
+
+    /// The table as first asked for. Walking several hundred images for every handled error would
+    /// cost milliseconds, and what loads later is almost never the app's own code.
+    public static let loaded = snapshot()
 
     public static func snapshot() -> [TFKitBinaryImage] {
         var images: [TFKitBinaryImage] = []
@@ -70,9 +79,10 @@ public enum TFBinaryImages {
             let command = cursor.assumingMemoryBound(to: load_command.self).pointee
             if command.cmd == LC_UUID {
                 let uuidCommand = cursor.assumingMemoryBound(to: uuid_command.self).pointee
-                return NSUUID(uuidBytes: withUnsafeBytes(of: uuidCommand.uuid) {
-                    $0.bindMemory(to: UInt8.self).baseAddress
-                }).uuidString
+                // By value. A pointer taken with `withUnsafeBytes` and used after its closure is
+                // dangling: an optimised build then gave every image the same leftover bytes, a new
+                // set on each launch, and no release crash ever matched its dSYM.
+                return UUID(uuid: uuidCommand.uuid).uuidString
             }
             guard command.cmdsize > 0 else { return nil }
             cursor = cursor.advanced(by: Int(command.cmdsize))

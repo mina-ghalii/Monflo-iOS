@@ -105,21 +105,34 @@ public final class TFKotlinCoreBridge: TFCrashCore {
     // MARK: - Errors
 
     public func recordHandledError(type: String, message: String?, stack: String?) {
-        // Dart errors reach this method from the Flutter plugin; everything else is native.
-        let layer: TFErrorLayer =
-            (type.hasPrefix("Dart") || type.contains("Flutter")) ? .dart : .ios
+        record(type: type, message: message, stack: stack, layer: .ios, fatal: false)
+    }
+
+    public func recordDartError(type: String, message: String?, stack: String?, fatal: Bool) {
+        record(type: type, message: message, stack: stack, layer: .dart, fatal: fatal)
+    }
+
+    private func record(type: String, message: String?, stack: String?, layer: TFErrorLayer, fatal: Bool) {
+        // `Thread.callStackSymbols` text becomes real frames, so the error is grouped by where it
+        // happened and a dSYM can add files and lines. Anything else is kept as text only.
+        let parsed = layer == .ios ? stack.map { TFNativeCrashConverter.parseCallStack($0) } : nil
 
         Monflo.shared.recordError(
             event: TFCrashEvent(
                 id: UUID().uuidString,
-                kind: TFEventKind.handled,
+                kind: fatal ? TFEventKind.crash : TFEventKind.handled,
                 timestampMs: Self.nowMs(),
-                fatal: false,
+                fatal: fatal,
                 exception: TFExceptionInfo(
                     type: type,
                     value: message,
                     layer: layer,
-                    frames: [],
+                    frames: (parsed?.frames ?? []).map {
+                        TFStackFrame(
+                            symbol: $0.symbol, file: nil, line: nil, column: nil,
+                            instructionAddress: $0.address, module: $0.module, inApp: $0.isApp
+                        )
+                    },
                     rawStackTrace: stack,
                     cause: nil,
                     signal: nil,
@@ -127,7 +140,12 @@ public final class TFKotlinCoreBridge: TFCrashCore {
                     faultAddress: nil
                 ),
                 threads: [],
-                binaryImages: [],
+                binaryImages: (parsed?.images ?? []).map {
+                    TFBinaryImage(
+                        name: $0.name, uuid: $0.uuid, baseAddress: $0.base,
+                        size: KotlinLong(longLong: Int64($0.size)), arch: $0.arch
+                    )
+                },
                 diagnostic: nil
             )
         )
@@ -378,6 +396,7 @@ public final class TFKotlinQaBridge: TFQaBridge {
     public var qaIsAvailable: Bool { TFQaIos.shared.isAvailable }
     public var qaMaskedViews: [String] { TFQaIos.shared.maskedViews }
     public var qaRecordingStartedAtMs: Int64 { TFQaIos.shared.recordingStartedAtMs }
+    public var qaRecordingSummary: String { TFQaIos.shared.recordingSummary }
     public var qaPortalURL: String? { TFQaIos.shared.portalUrl }
 
     private var listenerBox: TFQaListenerBox?
@@ -421,6 +440,26 @@ public final class TFKotlinQaBridge: TFQaBridge {
 
     public func qaRecordLog(level: String, tag: String?, message: String) {
         TFQaIos.shared.recordLog(level: level, tag: tag, message: message)
+    }
+
+    public var qaUserReportsEnabled: Bool { TFQaIos.shared.userReportsEnabled }
+    public var qaUserReportDisclosure: String { TFQaIos.shared.userReportDisclosure }
+
+    public func qaBeginUserReport() -> String? {
+        TFQaIos.shared.beginUserReport()
+    }
+
+    public func qaSubmitUserReport(draftId: String, description: String) -> TFKitUserReportResult {
+        TFKitUserReportResult(rawValue: TFQaIos.shared.submitUserReport(draftId: draftId, description: description))
+            ?? .notAllowed
+    }
+
+    public func qaDiscardUserReport(draftId: String) {
+        TFQaIos.shared.discardUserReport(draftId: draftId)
+    }
+
+    public func qaTraceHeaders(url: String, traceparent: String?, baggage: String?) -> [String: String] {
+        TFQaIos.shared.traceHeaders(url: url, traceparent: traceparent, baggage: baggage)
     }
 
     public func qaRecordNetwork(_ exchange: TFQaHttpExchange) {
@@ -545,6 +584,9 @@ public enum TFCrashIOS {
     /// A convenience wrapper because Kotlin default arguments are lost in the Objective-C
     /// interop: the generated initialiser requires all twenty-three parameters, and spelling them
     /// out at every call site is how one of them silently ends up wrong.
+    ///
+    /// `environment` is not needed: the server reads the environment from the API key. It only
+    /// picks a default for the first launch, before the server's settings have arrived.
     public static func makeConfig(
         endpoint: String,
         apiKey: String,
@@ -640,7 +682,7 @@ public enum TFCrashIOS {
         Self.qaBridge = qaBridge
         let bootstrap = TFCrashBootstrap(
             core: core,
-            // Passing the QA bridge does not enable QA mode. The bubble appears only once the
+            // Passing the QA bridge does not enable QA mode. The QA menu opens only once the
             // server's per-app policy says yes *and* `setQaUnlocked(true)` has been called;
             // until then this costs one retained object.
             qaBridge: qaBridge,
@@ -662,6 +704,10 @@ public enum TFCrashIOS {
         bootstrap.start(currentSessionId: nativeSessionId)
         syncHostInfo()
 
+        // Before start, which is what writes the first lines and stakes the "still running" marker.
+        TFIosHost.shared.log = { TFKitLog.write($0) }
+        TFIosHost.shared.isDebuggerAttached = TFHostInfo.isDebuggerAttached
+
         Monflo.shared.start(
             config: config,
             fileStore: TFIosFileStore(),
@@ -681,7 +727,7 @@ public enum TFCrashIOS {
     /// handlers write into a throwaway directory and a crash arrives with no breadcrumbs.
     public static func rehomeCrashHandlers(_ bootstrap: TFCrashBootstrap) {
         guard let sessionId = Monflo.shared.activeSessionId else {
-            NSLog("[TFCrash] no active session; crash handlers stay on the launch directory")
+            TFKitLog.write("Monflo [TFCrash] WARN no active session; crash handlers stay on the launch directory")
             return
         }
         bootstrap.rehomeCrashHandlers(sessionId: sessionId)
@@ -697,6 +743,21 @@ public enum TFCrashIOS {
     /// the signed-in account.
     public static func setQaUnlocked(_ unlocked: Bool) {
         TFQaIos.shared.setUnlocked(unlocked: unlocked)
+    }
+
+    /// Whether shaking the phone opens the SDK's menu: the QA menu for unlocked testers, "Report a
+    /// problem" for everyone else. On by default, and the server still decides whether either
+    /// exists. Turn it off when the app uses the shake gesture itself, and call `showShakeMenu()`.
+    @MainActor
+    public static func setShakeEnabled(_ enabled: Bool) {
+        TFShakeReporter.shared.isShakeEnabled = enabled
+    }
+
+    /// Opens what a shake would, for a menu item of your own. Does nothing while the server has
+    /// both QA mode and shake to report off.
+    @MainActor
+    public static func showShakeMenu() {
+        TFShakeReporter.shared.show()
     }
 
     /// Declares that every sensitive SwiftUI view in the app is marked with `.monfloMasked()`.
@@ -727,6 +788,33 @@ public enum TFCrashIOS {
     /// `^[a-z][a-z0-9_]{1,47}$`; anything else is dropped. No properties, by design.
     public static func track(_ name: String) {
         Monflo.shared.track(name: name)
+    }
+
+    /// Reports an error the app caught and recovered from. It appears in the dashboard as "Handled".
+    ///
+    /// `message` is sent as written and is never redacted, so by default it holds only the error's
+    /// domain and code. An error's own description can carry user content; pass one only if you
+    /// know it doesn't.
+    public static func recordError(_ error: Error, message: String? = nil) {
+        let details = error as NSError
+        core?.recordHandledError(
+            type: String(reflecting: type(of: error)),
+            message: message ?? "\(details.domain) \(details.code)",
+            stack: Thread.callStackSymbols.dropFirst().joined(separator: "\n")
+        )
+    }
+
+    /// Adds a line to the trail that is sent with the next crash or error. `message` and `data`
+    /// are sent as written and are never redacted: no names, numbers or other user content.
+    public static func leaveBreadcrumb(_ message: String, category: String = "app", data: [String: String] = [:]) {
+        Monflo.shared.leaveBreadcrumb(
+            type: TFBreadcrumbType.custom,
+            category: category,
+            message: message,
+            level: TFBreadcrumbLevel.info,
+            data: data,
+            frameSequence: nil
+        )
     }
 
     /// Adds the QA network interceptor to a session configuration the host builds itself.

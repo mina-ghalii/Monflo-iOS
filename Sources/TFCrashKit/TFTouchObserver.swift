@@ -42,7 +42,7 @@ public final class TFTouchObserver: NSObject {
     }
 
     private func attach(to window: UIWindow) {
-        // Never observe our own overlay: a tap on the bubble is not a step in anyone's repro,
+        // Never observe our own overlay: a tap in the QA menu is not a step in anyone's repro,
         // and capturing a frame of it would put the QA menu in the replay.
         guard !(window is TFQaOverlayWindow) else { return }
         guard !observedWindows.contains(window) else { return }
@@ -62,7 +62,7 @@ public final class TFTouchObserver: NSObject {
 
         let location = recognizer.location(in: window)
         let target = window.hitTest(location, with: nil)
-        let targetLabel = identifier(for: target)
+        let targetLabel = TFTapTarget.name(for: target)
 
         let touch = TFTouch(
             x: Float(location.x),
@@ -201,21 +201,6 @@ public final class TFTouchObserver: NSObject {
             current = candidate.superview
         }
         return nil
-    }
-
-    /// Walks up from the hit view to the nearest ancestor with an accessibility identifier.
-    ///
-    /// Identifiers come from source code. `accessibilityLabel` and the view's own text are
-    /// deliberately not used as a fallback — both routinely contain user data.
-    private func identifier(for view: UIView?) -> String? {
-        var current = view
-        while let candidate = current {
-            if let identifier = candidate.accessibilityIdentifier, !identifier.isEmpty {
-                return identifier
-            }
-            current = candidate.superview
-        }
-        return view.map { String(describing: type(of: $0)) }
     }
 }
 

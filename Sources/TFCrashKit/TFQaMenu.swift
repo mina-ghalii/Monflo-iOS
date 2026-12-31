@@ -1,104 +1,103 @@
 import UIKit
 
-/// The window the bubble lives in.
+/// The window the QA menu and its dialogs live in, only while one of them is on screen.
 ///
 /// A separate `UIWindow` rather than a view added to the host's hierarchy, for three reasons
 /// that all bite in practice:
 ///
 ///  - the host app pushes, presents and replaces its root view controller, and a subview would
 ///    disappear with it,
-///  - a modal presented over full screen would cover an in-hierarchy bubble,
-///  - and the wireframe serializer and the screenshot both walk the host's windows, so a bubble
+///  - a modal presented over full screen would cover an in-hierarchy menu,
+///  - and the wireframe serializer and the screenshot both walk the host's windows, so a menu
 ///    inside one would appear in every replay frame and every screenshot.
 ///
 /// `hitTest` returns nil for anything that is not one of our own views, so the window is
-/// completely transparent to touches everywhere else. It is never made key: a window that steals
-/// key status changes which keyboard the host sees and breaks first-responder chains.
+/// completely transparent to touches everywhere else. It is key only while one of our dialogs is
+/// up, whose text fields need it: a window that steals key status changes which keyboard the host
+/// sees, breaks first-responder chains, and hides the host from VoiceOver and UI tests. A tap on
+/// the menu would otherwise be enough to take it; `TFQaMenu` hands it back after a dialog.
 final class TFQaOverlayWindow: UIWindow {
+    var acceptsKey = true
+
+    @available(iOS 15.0, *)
+    override var canBecomeKey: Bool { acceptsKey }
+
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard let hit = super.hitTest(point, with: event) else { return nil }
+        // Modal: a tap outside the share sheet has to reach UIKit, which closes it, not the host.
+        if rootViewController?.presentedViewController != nil { return hit }
         return hit === self || hit === rootViewController?.view ? nil : hit
     }
 }
 
-/// Holds the bubble. Deliberately empty of chrome so nothing shifts the host's layout.
+/// Holds the menu. Deliberately empty of chrome so nothing shifts the host's layout.
 final class TFQaOverlayViewController: UIViewController {
-    override var prefersStatusBarHidden: Bool { true }
-    override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation { .none }
     override func loadView() {
         view = UIView()
         view.backgroundColor = .clear
     }
 }
 
-/// The floating QA control: a 56 pt dark pill, docked to an edge, that opens a bottom sheet.
+/// The QA menu: a dark bottom sheet, opened by shaking the phone.
+///
+/// Nothing is on screen until the shake: no button floats over the host's UI. `TFShakeReporter`
+/// owns the gesture and asks this for the menu first.
 ///
 /// # Design
 ///
-/// The pill never adopts the host app's style — fixed `#14171C` surface, white glyph, soft
-/// shadow, dark sheet and dark alerts — because a QA control that looks like part of the app is
-/// one a tester or a screenshot reviewer mistakes for the app. It docks to an edge at ~40 %
-/// height, clear of tab bars, FABs and the primary call to action, and springs to the nearer
-/// side when dragged; where it was left is remembered per app. Idle shows a neutral record
-/// glyph. Recording shows a red ring and a monospaced `mm:ss` timer. Every action lives in a
-/// bottom sheet with 48 pt rows; End asks once; success gives the portal link with Copy and
-/// Share. Every target is ≥ 44 pt and every control has a VoiceOver label. Geometry and colours:
-/// `TFQaBubbleLayout`, which mirrors the shared Kotlin object of the same name.
+/// The menu never adopts the host app's style — fixed dark surfaces and dark alerts — because a QA
+/// control that looks like part of the app is one a tester or a screenshot reviewer mistakes for
+/// the app. 48 pt rows; End asks once; success gives the portal link with Copy and Share.
+/// Colours: `TFQaMenuStyle`, which mirrors the shared Kotlin object of the same name.
 ///
-/// # Visibility is not recording
+/// # Who gets it
 ///
-/// The pill is shown when `qaIsAvailable` — the server armed QA mode *and* the host unlocked
-/// it — never merely because something is recording. An automatic `whole_session` recording on
-/// a driver's phone has no bubble at all.
+/// Only when `qaIsAvailable` — the server armed QA mode *and* the host unlocked it — never merely
+/// because something is recording. A driver whose phone records automatically gets no menu.
 @MainActor
-public final class TFQaBubble: NSObject {
+public final class TFQaMenu: NSObject {
 
     private weak var bridge: TFQaBridge?
     private var window: TFQaOverlayWindow?
-    private let pill = TFQaPillView()
+    private weak var hostKeyWindow: UIWindow?
     private var sheet: TFQaSheetView?
-    private var ticker: Timer?
+    private var dialogUp = false
+    /// Toasts and flashes on screen. The window goes when the last of them does.
+    private var transients = 0
 
-    private var state: TFKitQaState = .unavailable
     private var portalURL: String?
+    private var startRequested = false
     private var endRequested = false
 
-    private var onLeft = false
-    private var yFraction = TFQaBubbleLayout.defaultYFraction
-
-    private static let sideKey = "io.github.minaghalii.tfcrash.qa.bubbleSide"
-    private static let yKey = "io.github.minaghalii.tfcrash.qa.bubbleY"
     private static let reporterKey = "io.github.minaghalii.tfcrash.qa.reporter"
 
     public init(bridge: TFQaBridge) {
         self.bridge = bridge
         super.init()
-        self.state = bridge.qaState
-        let defaults = UserDefaults.standard
-        onLeft = defaults.bool(forKey: Self.sideKey)
-        if defaults.object(forKey: Self.yKey) != nil {
-            yFraction = CGFloat(defaults.double(forKey: Self.yKey))
-        }
-        // Once, here: install() can run again after a teardown and must not stack targets.
-        pill.addTarget(self, action: #selector(openActions), for: .touchUpInside)
-        pill.addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:))))
     }
 
     /// Called by `TFCrashBootstrap`, which owns observation of the bridge.
     ///
-    /// The bubble deliberately does not register itself: the bootstrap also has to flip
+    /// The menu deliberately does not register itself: the bootstrap also has to flip
     /// `TFQaURLProtocol.isRecording` on the same transition, and two observers of one state are
     /// two things that can disagree about it.
     public func update(state: TFKitQaState) {
-        let previous = self.state
-        self.state = state
-        if state == .starting { portalURL = nil }
-        refresh()
-
-        // End → idle after the tester asked to end: the moment to hand them the link.
-        if endRequested, previous != state, state == .idle || state == .unavailable {
+        switch state {
+        case .starting:
+            portalURL = nil
+        case .recording:
+            guard startRequested else { return }
+            startRequested = false
+            // Nothing on screen says so otherwise, and nothing else says how to stop.
+            toast("Recording. Shake the phone to add a note or stop.")
+        case .idle, .unavailable:
+            startRequested = false
+            // The tester asked to end: the moment to hand them the link.
+            guard endRequested else { return }
             endRequested = false
             showSuccess()
+        case .ending:
+            break
         }
     }
 
@@ -112,22 +111,20 @@ public final class TFQaBubble: NSObject {
 
     // ---------------------------------------------------------------- lifecycle
 
-    /// Shows or hides the bubble to match the recorder. Idempotent.
-    public func refresh() {
-        let available = bridge?.qaIsAvailable ?? false
-        if available || sheet != nil || endRequested {
-            install()
-            render()
-        } else {
-            teardown()
-        }
+    /// Opens the menu. False when this person may not record, so the caller can offer the report
+    /// dialog instead. `reportProblem` adds a "Report a problem" row.
+    func open(reportProblem: (() -> Void)?) -> Bool {
+        guard let bridge, bridge.qaIsAvailable else { return false }
+        // A second shake while the menu or one of its dialogs is up changes nothing.
+        guard sheet == nil, !dialogUp else { return true }
+        openActions(bridge: bridge, reportProblem: reportProblem)
+        return true
     }
 
     public func teardown() {
-        ticker?.invalidate()
-        ticker = nil
-        closeSheet(animated: false)
-        pill.removeFromSuperview()
+        sheet?.removeFromSuperview()
+        sheet = nil
+        dialogUp = false
         window?.isHidden = true
         window = nil
     }
@@ -137,37 +134,21 @@ public final class TFQaBubble: NSObject {
 
         let window = TFQaOverlayWindow(windowScene: scene)
         window.backgroundColor = .clear
-        // Above alerts (1000) so the bubble is reachable while a modal is up — a tester needs to
+        // Above alerts (1000) so the menu is usable while a modal is up — a tester needs to
         // screenshot the error dialog, which is exactly when it is on screen.
         window.windowLevel = .alert + 1
         window.overrideUserInterfaceStyle = .dark
         window.rootViewController = TFQaOverlayViewController()
+        window.acceptsKey = false
         window.isHidden = false
         self.window = window
-
-        window.rootViewController?.view.addSubview(pill)
-        layoutPill(animated: false)
     }
 
-    private func render() {
-        let recording = state == .recording || state == .starting
-        pill.isHidden = !(bridge?.qaIsAvailable ?? false)
-        pill.setRecording(recording, elapsedMs: elapsedMs())
-        layoutPill(animated: false)
-
-        ticker?.invalidate()
-        ticker = nil
-        if recording {
-            let timer = Timer(
-                timeInterval: 1, target: self, selector: #selector(tick), userInfo: nil, repeats: true
-            )
-            RunLoop.main.add(timer, forMode: .common)
-            ticker = timer
-        }
-    }
-
-    @objc private func tick() {
-        pill.setRecording(true, elapsedMs: elapsedMs())
+    /// Takes the window away once nothing of ours is showing.
+    private func releaseWindow() {
+        guard sheet == nil, !dialogUp, transients == 0 else { return }
+        window?.isHidden = true
+        window = nil
     }
 
     private func elapsedMs() -> Int64 {
@@ -175,62 +156,13 @@ public final class TFQaBubble: NSObject {
         return Int64(Date().timeIntervalSince1970 * 1000) - started
     }
 
-    // ---------------------------------------------------------------- geometry
+    private func elapsedLine() -> String { "Recording · " + TFQaMenuStyle.formatElapsed(ms: elapsedMs()) }
 
     private var container: UIView? { window?.rootViewController?.view }
 
-    private func layoutPill(animated: Bool) {
-        guard let container else { return }
-        let insets = container.safeAreaInsets
-        let width = pill.isRecording ? TFQaBubbleLayout.pillRecordingWidth : TFQaBubbleLayout.pillIdleWidth
-        let x = TFQaBubbleLayout.dockedLeft(
-            onLeft: onLeft, pillWidth: width, containerWidth: container.bounds.width,
-            insetLeft: insets.left, insetRight: insets.right
-        )
-        let y = TFQaBubbleLayout.top(
-            forFraction: yFraction, containerHeight: container.bounds.height,
-            insetTop: insets.top, insetBottom: insets.bottom
-        )
-        let frame = CGRect(x: x, y: y, width: width, height: TFQaBubbleLayout.pillHeight)
-        guard animated, !UIAccessibility.isReduceMotionEnabled else {
-            pill.frame = frame
-            return
-        }
-        UIView.animate(
-            withDuration: 0.32, delay: 0, usingSpringWithDamping: 0.8, initialSpringVelocity: 0.4,
-            options: [.allowUserInteraction, .beginFromCurrentState],
-            animations: { self.pill.frame = frame }
-        )
-    }
-
-    @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
-        guard let container else { return }
-        let translation = recognizer.translation(in: container)
-
-        switch recognizer.state {
-        case .changed:
-            pill.center = CGPoint(x: pill.center.x + translation.x, y: pill.center.y + translation.y)
-            recognizer.setTranslation(.zero, in: container)
-        case .ended, .cancelled, .failed:
-            onLeft = TFQaBubbleLayout.snapsLeft(centerX: pill.center.x, containerWidth: container.bounds.width)
-            let insets = container.safeAreaInsets
-            let top = TFQaBubbleLayout.clampTop(
-                pill.frame.minY, containerHeight: container.bounds.height,
-                insetTop: insets.top, insetBottom: insets.bottom
-            )
-            yFraction = TFQaBubbleLayout.fraction(forTop: top, containerHeight: container.bounds.height)
-            UserDefaults.standard.set(onLeft, forKey: Self.sideKey)
-            UserDefaults.standard.set(Double(yFraction), forKey: Self.yKey)
-            layoutPill(animated: true)
-        default:
-            break
-        }
-    }
-
     // ---------------------------------------------------------------- sheets
 
-    @objc private func openActions() {
-        guard let bridge else { return }
+    private func openActions(bridge: TFQaBridge, reportProblem: (() -> Void)?) {
         let recording = bridge.qaIsRecording
         var rows: [TFQaSheetView.Row] = []
         if recording {
@@ -248,20 +180,23 @@ public final class TFQaBubble: NSObject {
                 self?.promptStart()
             })
         }
+        if let reportProblem {
+            rows.append(.init(title: "Report a problem", hint: "Sends a report without recording", action: reportProblem))
+        }
         rows.append(.init(title: "Cancel", hint: "Closes this menu") {})
 
         openSheet(
             title: recording ? "QA session" : "QA recorder",
             subtitle: recording
-                ? "Recording · " + TFQaBubbleLayout.formatElapsed(ms: elapsedMs())
-                : "Records taps, screens, logs and network — including request and response bodies.",
+                ? elapsedLine()
+                : bridge.qaRecordingSummary,
             link: nil,
             rows: rows
         )
+        if recording { sheet?.updateSubtitle(everySecond: { [weak self] in self?.elapsedLine() }) }
     }
 
     private func showSuccess() {
-        install()
         guard let url = portalURL else {
             openSheet(
                 title: "Session ended",
@@ -289,8 +224,11 @@ public final class TFQaBubble: NSObject {
     }
 
     private func openSheet(title: String, subtitle: String, link: String?, rows: [TFQaSheetView.Row]) {
-        guard let container else { return }
         closeSheet(animated: false)
+        install()
+        guard let container else { return }
+        // The keyboard is drawn above every window, so an open one hides the whole sheet.
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         let sheet = TFQaSheetView(title: title, subtitle: subtitle, link: link, rows: rows) { [weak self] in
             self?.closeSheet(animated: true)
         }
@@ -305,8 +243,7 @@ public final class TFQaBubble: NSObject {
         guard let sheet else { return }
         self.sheet = nil
         sheet.dismiss(animated: animated) { [weak self] in
-            // A success sheet shown after the bubble lost availability leaves nothing behind.
-            self?.refresh()
+            self?.releaseWindow()
         }
     }
 
@@ -319,7 +256,28 @@ public final class TFQaBubble: NSObject {
     }
 
     private func present(_ controller: UIViewController) {
+        install()
+        if let key = window?.windowScene?.windows.first(where: \.isKeyWindow), key !== window {
+            hostKeyWindow = key
+        }
+        dialogUp = true
+        // Before presenting: a text field that takes focus in a window that is not key gets a
+        // caret and no keyboard.
+        window?.acceptsKey = true
+        window?.makeKey()
         window?.rootViewController?.present(controller, animated: true)
+    }
+
+    /// UIKit leaves the overlay key once a dialog closes, and until the next tap the host is then
+    /// missing from the accessibility tree. Every way out of a dialog calls this.
+    private func returnKeyToHost() {
+        window?.acceptsKey = false
+        let host = hostKeyWindow ?? window?.windowScene?.windows.first {
+            !($0 is TFQaOverlayWindow) && !$0.isHidden && $0.windowLevel == .normal
+        }
+        host?.makeKey()
+        dialogUp = false
+        releaseWindow()
     }
 
     private func promptStart() {
@@ -335,11 +293,13 @@ public final class TFQaBubble: NSObject {
             field.textContentType = .name
             field.accessibilityLabel = "Your name"
         }
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in self?.returnKeyToHost() })
         alert.addAction(UIAlertAction(title: "Start", style: .default) { [weak self, weak alert] _ in
+            self?.returnKeyToHost()
             let title = alert?.textFields?.first?.text ?? ""
             let reporter = alert?.textFields?.last?.text ?? ""
             UserDefaults.standard.set(reporter, forKey: Self.reporterKey)
+            self?.startRequested = true
             self?.bridge?.qaStartSession(title: title, reporter: reporter)
         })
         present(alert)
@@ -352,8 +312,9 @@ public final class TFQaBubble: NSObject {
             field.autocapitalizationType = .sentences
             field.accessibilityLabel = "Note"
         }
-        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self] _ in self?.returnKeyToHost() })
         alert.addAction(UIAlertAction(title: "Add", style: .default) { [weak self, weak alert] _ in
+            self?.returnKeyToHost()
             let text = (alert?.textFields?.first?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return }
             self?.bridge?.qaAddNote(text)
@@ -370,8 +331,9 @@ public final class TFQaBubble: NSObject {
             field.autocapitalizationType = .sentences
             field.accessibilityLabel = "Notes"
         }
-        alert.addAction(UIAlertAction(title: "Keep recording", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Keep recording", style: .cancel) { [weak self] _ in self?.returnKeyToHost() })
         alert.addAction(UIAlertAction(title: "End session", style: .destructive) { [weak self, weak alert] _ in
+            self?.returnKeyToHost()
             self?.endRequested = true
             self?.bridge?.qaEndSession(notes: alert?.textFields?.first?.text ?? "")
         })
@@ -379,13 +341,17 @@ public final class TFQaBubble: NSObject {
     }
 
     private func share(_ url: String) {
-        guard let presenter = window?.rootViewController else { return }
         let controller = UIActivityViewController(activityItems: [URL(string: url) ?? url], applicationActivities: nil)
         controller.overrideUserInterfaceStyle = .dark
-        // iPad requires an anchor; the pill is where the tester's attention already is.
-        controller.popoverPresentationController?.sourceView = pill
-        controller.popoverPresentationController?.sourceRect = pill.bounds
-        presenter.present(controller, animated: true)
+        // iPad requires an anchor; the menu it came from was at the bottom of the screen.
+        install()
+        if let container {
+            controller.popoverPresentationController?.sourceView = container
+            controller.popoverPresentationController?.sourceRect =
+                CGRect(x: container.bounds.midX, y: container.bounds.maxY - 1, width: 1, height: 1)
+        }
+        controller.completionWithItemsHandler = { [weak self] _, _, _, _ in self?.returnKeyToHost() }
+        present(controller)
     }
 
     private func takeScreenshot() {
@@ -423,26 +389,33 @@ public final class TFQaBubble: NSObject {
     private func flashCaptureFeedback() {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         UIAccessibility.post(notification: .announcement, argument: "Screenshot added")
-        guard let container, !UIAccessibility.isReduceMotionEnabled else { return }
+        guard !UIAccessibility.isReduceMotionEnabled else { return }
+        install()
+        guard let container else { return }
+        transients += 1
         let flash = UIView(frame: container.bounds)
         flash.backgroundColor = .white
         flash.isUserInteractionEnabled = false
-        container.insertSubview(flash, belowSubview: pill)
-        UIView.animate(withDuration: 0.25, animations: { flash.alpha = 0 }) { _ in
+        container.addSubview(flash)
+        UIView.animate(withDuration: 0.25, animations: { flash.alpha = 0 }) { [weak self] _ in
             flash.removeFromSuperview()
+            self?.transients -= 1
+            self?.releaseWindow()
         }
     }
 
     private func toast(_ message: String) {
         UIAccessibility.post(notification: .announcement, argument: message)
+        install()
         guard let container else { return }
+        transients += 1
 
         let label = TFQaPaddedLabel()
         label.text = message
         label.numberOfLines = 0
         label.font = .systemFont(ofSize: 14, weight: .medium)
-        label.textColor = TFQaBubbleLayout.onSurface
-        label.backgroundColor = TFQaBubbleLayout.surface
+        label.textColor = TFQaMenuStyle.onSurface
+        label.backgroundColor = TFQaMenuStyle.surface
         label.layer.cornerRadius = 12
         label.layer.masksToBounds = true
         label.textAlignment = .center
@@ -458,8 +431,10 @@ public final class TFQaBubble: NSObject {
 
         label.alpha = 0
         UIView.animate(withDuration: 0.2, animations: { label.alpha = 1 }) { _ in
-            UIView.animate(withDuration: 0.3, delay: 2.4, animations: { label.alpha = 0 }) { _ in
+            UIView.animate(withDuration: 0.3, delay: 2.4, animations: { label.alpha = 0 }) { [weak self] _ in
                 label.removeFromSuperview()
+                self?.transients -= 1
+                self?.releaseWindow()
             }
         }
     }
@@ -476,7 +451,7 @@ public final class TFQaBubble: NSObject {
     private static var noticeWindow: TFQaOverlayWindow?
 
     /// Shows the notice before an automatic recording, in its own overlay window (there may be
-    /// no bubble at all — a driver on a production build never has one). Only an explicit OK
+    /// no QA menu at all — a driver on a production build never has one). Only an explicit OK
     /// answers yes.
     static func presentRecordingNotice(_ message: String, answer: @escaping (Bool) -> Void) {
         guard noticeWindow == nil, let scene = activeScene() else {
@@ -502,81 +477,6 @@ public final class TFQaBubble: NSObject {
     }
 }
 
-// MARK: - The pill
-
-/// One control, so VoiceOver sees one button with one label and a live value.
-final class TFQaPillView: UIControl {
-
-    private(set) var isRecording = false
-    private let ring = CAShapeLayer()
-    private let idleRing = CAShapeLayer()
-    private let idleDot = CAShapeLayer()
-    private let recordDot = CAShapeLayer()
-    private let timer = UILabel()
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        backgroundColor = TFQaBubbleLayout.surface
-        layer.cornerRadius = TFQaBubbleLayout.pillHeight / 2
-        layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.3
-        layer.shadowRadius = 8
-        layer.shadowOffset = CGSize(width: 0, height: 3)
-
-        idleRing.fillColor = UIColor.clear.cgColor
-        idleRing.strokeColor = TFQaBubbleLayout.onSurface.cgColor
-        idleRing.lineWidth = 2
-        idleDot.fillColor = TFQaBubbleLayout.onSurface.cgColor
-        ring.fillColor = UIColor.clear.cgColor
-        ring.strokeColor = TFQaBubbleLayout.recordRing.cgColor
-        ring.lineWidth = 3
-        recordDot.fillColor = TFQaBubbleLayout.recordAccent.cgColor
-        [idleRing, idleDot, ring, recordDot].forEach(layer.addSublayer)
-
-        timer.font = .monospacedSystemFont(ofSize: 15, weight: .semibold)
-        timer.textColor = TFQaBubbleLayout.onSurface
-        timer.isAccessibilityElement = false
-        addSubview(timer)
-
-        isAccessibilityElement = true
-        accessibilityTraits = .button
-        accessibilityLabel = "QA recorder"
-        accessibilityHint = "Opens the QA menu. Drag to move."
-        setRecording(false, elapsedMs: 0)
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
-
-    func setRecording(_ recording: Bool, elapsedMs: Int64) {
-        isRecording = recording
-        timer.text = TFQaBubbleLayout.formatElapsed(ms: elapsedMs)
-        accessibilityValue = TFQaBubbleLayout.accessibilityValue(recording: recording, elapsedMs: elapsedMs)
-        idleRing.isHidden = recording
-        idleDot.isHidden = recording
-        ring.isHidden = !recording
-        recordDot.isHidden = !recording
-        timer.isHidden = !recording
-        setNeedsLayout()
-    }
-
-    override var isHighlighted: Bool {
-        didSet { alpha = isHighlighted ? 0.8 : 1 }
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        let h = bounds.height
-        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: h / 2).cgPath
-        let center = CGPoint(x: bounds.midX, y: bounds.midY)
-        idleRing.path = UIBezierPath(arcCenter: center, radius: 10, startAngle: 0, endAngle: .pi * 2, clockwise: true).cgPath
-        idleDot.path = UIBezierPath(arcCenter: center, radius: 5.5, startAngle: 0, endAngle: .pi * 2, clockwise: true).cgPath
-        ring.path = UIBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 1.5), cornerRadius: h / 2 - 1.5).cgPath
-        let dotCenter = CGPoint(x: 22, y: bounds.midY)
-        recordDot.path = UIBezierPath(arcCenter: dotCenter, radius: 6, startAngle: 0, endAngle: .pi * 2, clockwise: true).cgPath
-        timer.frame = CGRect(x: 34, y: 0, width: bounds.width - 40, height: h)
-    }
-}
-
 // MARK: - The sheet
 
 /// A dark bottom sheet with 48 pt rows over a scrim that dismisses it.
@@ -591,10 +491,13 @@ final class TFQaSheetView: UIView {
 
     private let scrim = UIButton(type: .custom)
     private let panel = UIView()
+    private let subtitleLabel: UILabel
+    private var ticker: Timer?
     private let onClose: () -> Void
 
     init(title: String, subtitle: String, link: String?, rows: [Row], onClose: @escaping () -> Void) {
         self.onClose = onClose
+        subtitleLabel = Self.label(subtitle, size: 13, weight: .regular, color: TFQaMenuStyle.onSurfaceMuted)
         super.init(frame: .zero)
 
         scrim.backgroundColor = UIColor.black.withAlphaComponent(0.45)
@@ -604,7 +507,7 @@ final class TFQaSheetView: UIView {
         scrim.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         addSubview(scrim)
 
-        panel.backgroundColor = TFQaBubbleLayout.sheetSurface
+        panel.backgroundColor = TFQaMenuStyle.sheetSurface
         panel.layer.cornerRadius = 16
         panel.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
         panel.accessibilityViewIsModal = true
@@ -617,12 +520,12 @@ final class TFQaSheetView: UIView {
         stack.translatesAutoresizingMaskIntoConstraints = false
         panel.addSubview(stack)
 
-        let heading = Self.label(title, size: 17, weight: .semibold, color: TFQaBubbleLayout.onSurface)
+        let heading = Self.label(title, size: 17, weight: .semibold, color: TFQaMenuStyle.onSurface)
         heading.accessibilityTraits = .header
         stack.addArrangedSubview(heading)
-        stack.addArrangedSubview(Self.label(subtitle, size: 13, weight: .regular, color: TFQaBubbleLayout.onSurfaceMuted))
+        stack.addArrangedSubview(subtitleLabel)
         if let link {
-            let linkLabel = Self.label(link, size: 14, weight: .regular, color: TFQaBubbleLayout.recordAccent)
+            let linkLabel = Self.label(link, size: 14, weight: .regular, color: TFQaMenuStyle.recordAccent)
             linkLabel.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
             linkLabel.accessibilityLabel = "Session link, \(link)"
             stack.addArrangedSubview(linkLabel)
@@ -644,6 +547,20 @@ final class TFQaSheetView: UIView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    /// Rewrites the subtitle once a second for as long as the sheet is on screen.
+    func updateSubtitle(everySecond text: @escaping () -> String?) {
+        ticker?.invalidate()
+        ticker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
+            guard let self, let line = text() else { return timer.invalidate() }
+            self.subtitleLabel.text = line
+        }
+    }
+
+    override func willMove(toSuperview newSuperview: UIView?) {
+        super.willMove(toSuperview: newSuperview)
+        if newSuperview == nil { ticker?.invalidate() }
+    }
 
     func present() {
         layoutIfNeeded()
@@ -677,13 +594,13 @@ final class TFQaSheetView: UIView {
     private func button(for row: Row) -> UIButton {
         let button = UIButton(type: .system)
         button.setTitle(row.title, for: .normal)
-        button.setTitleColor(row.destructive ? TFQaBubbleLayout.recordAccent : TFQaBubbleLayout.onSurface, for: .normal)
+        button.setTitleColor(row.destructive ? TFQaMenuStyle.recordAccent : TFQaMenuStyle.onSurface, for: .normal)
         button.titleLabel?.font = .systemFont(ofSize: 17, weight: .regular)
         button.titleLabel?.adjustsFontForContentSizeCategory = true
         button.contentHorizontalAlignment = .leading
         button.contentEdgeInsets = UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
         button.accessibilityHint = row.hint
-        button.heightAnchor.constraint(greaterThanOrEqualToConstant: TFQaBubbleLayout.sheetRowHeight).isActive = true
+        button.heightAnchor.constraint(greaterThanOrEqualToConstant: TFQaMenuStyle.sheetRowHeight).isActive = true
         button.addAction(UIAction { [weak self] _ in
             self?.onClose()
             row.action()

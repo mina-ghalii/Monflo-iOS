@@ -192,7 +192,7 @@ public enum TFQaScreenshot {
 
     /// Windows worth drawing, back to front.
     ///
-    /// The QA overlays are excluded: a screenshot with the bubble or its sheet in it documents
+    /// The QA overlays are excluded: a screenshot with the QA menu in it documents
     /// the SDK rather than the bug.
     @MainActor
     private static func visibleWindows() -> [UIWindow] {

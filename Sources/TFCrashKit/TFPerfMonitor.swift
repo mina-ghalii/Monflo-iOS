@@ -53,7 +53,9 @@ extension TFPerfBridge {
 /// - **Warm start:** `willEnterForeground` → the first frame after the next `didBecomeActive`.
 /// - **Screen TTID:** `viewDidLoad` → the first frame after the controller's first
 ///   `viewWillAppear`. UIKit containers and Flutter hosts are skipped (Flutter times its own
-///   routes); names come from `TFScreenTracker`'s rules, so they match the breadcrumbs.
+///   routes); names come from `TFScreenTracker`'s rules, so they match the breadcrumbs. A SwiftUI
+///   screen is timed by `monfloScreen(_:)` instead, from its first `body` to its first frame:
+///   SwiftUI's own hosting controllers (`NavigationStackHostingController<AnyView>`) name nothing.
 /// - **First frame:** the `targetTimestamp` of the first `CADisplayLink` callback after the
 ///   triggering event — the presentation time of the frame committed in that run-loop turn.
 /// - **Frames:** the same display link. A callback more than 1.5 × the frame budget after the
@@ -104,7 +106,11 @@ public final class TFPerfMonitor: NSObject {
 
         processStart = TFProcessInfo.startDate()
         let prewarmed = ProcessInfo.processInfo.environment["ActivePrewarm"] == "1"
-        let state = UIApplication.shared.applicationState
+        // Inside a SwiftUI `App.init` the application says "active" before it has launched at all.
+        // With no scene connected yet, this is a launch in progress.
+        let launching = UIApplication.shared.connectedScenes.isEmpty
+        let state: UIApplication.State =
+            launching && UIApplication.shared.applicationState == .active ? .inactive : UIApplication.shared.applicationState
         // Started late (already active) or in the background: the first frame either already
         // happened or is not a launch the user is waiting for.
         coldStartPending = processStart != nil && !prewarmed && state == .inactive
@@ -279,6 +285,10 @@ public final class TFPerfMonitor: NSObject {
     /// The name TTID is filed under, or nil for a controller that is not a screen of its own.
     static func ttidScreenName(for controller: UIViewController) -> String? {
         if TFScreenTracker.isFlutterHost(controller) { return nil }
+        // A generic SwiftUI host is the same class for every screen. An app's own subclass is a name.
+        if TFScreenTracker.isSwiftUIHost(controller), String(describing: type(of: controller)).contains("<") {
+            return nil
+        }
         return TFScreenTracker.resolveScreenName(
             className: String(describing: type(of: controller)),
             isFlutterHost: false,
@@ -294,6 +304,20 @@ public final class TFPerfMonitor: NSObject {
         objc_setAssociatedObject(controller, &loadStartKey, NSNumber(value: CACurrentMediaTime()),
                                  .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
         bridge.perfMarkScreenStart(name)
+    }
+
+    /// A `monfloScreen` body is being evaluated for the first time: its load starts here. Main thread.
+    static func swiftUIScreenBegan(_ name: String) -> CFTimeInterval? {
+        guard shared.started, let bridge, bridge.perfIsCollecting else { return nil }
+        bridge.perfMarkScreenStart(name)
+        return CACurrentMediaTime()
+    }
+
+    /// The same screen appeared: its next frame is its first.
+    static func swiftUIScreenAppeared(_ name: String, began: CFTimeInterval) {
+        shared.onNextFrame { target in
+            bridge?.perfRecordScreenTtid(screen: name, durationMs: Int64(max(0, target - began) * 1000))
+        }
     }
 
     static func controllerWillAppear(_ controller: UIViewController) {
@@ -363,13 +387,14 @@ enum TFProcessInfo {
 
 /// Detects main-thread hangs of 250 ms or more.
 ///
-/// A background thread posts a block to the main queue every 200 ms while the app is active and
-/// measures how long it waited to run; 250 ms or more is a hang of that length. The main-thread
+/// A background thread posts a block to the main queue every 50 ms while the app is active and
+/// measures how long it waited to run; 250 ms or more is a hang of that length. A hang that began
+/// just after the last ping is under-reported by at most that interval. The main-thread
 /// cost is one timestamp read and a semaphore signal. Feeds the `hang` histogram only — never a
 /// crash event, so it cannot duplicate MetricKit's hang or the watchdog-termination path.
 final class TFPerfHangWatchdog {
     private static let thresholdSeconds: CFTimeInterval = 0.25
-    private static let intervalSeconds: TimeInterval = 0.2
+    private static let intervalSeconds: TimeInterval = 0.05
 
     private let condition = NSCondition()
     private var foreground = false

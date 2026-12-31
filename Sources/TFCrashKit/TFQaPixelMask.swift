@@ -62,73 +62,20 @@ public struct TFQaPixelMaskRules {
     }
 }
 
-/// The QA bubble's geometry and copy rules. Mirrors `TFQaBubbleLayout` in the shared Kotlin
-/// core; the tests assert the same numbers.
-public enum TFQaBubbleLayout {
-    public static let pillHeight: CGFloat = 56
-    public static let pillIdleWidth: CGFloat = 56
-    public static let pillRecordingWidth: CGFloat = 112
-    public static let edgeMargin: CGFloat = 12
+/// The QA menu's colours and copy rules. Mirrors `TFQaMenuStyle` in the shared Kotlin core; the
+/// tests assert the same numbers.
+public enum TFQaMenuStyle {
     public static let sheetRowHeight: CGFloat = 48
-    public static let defaultYFraction: CGFloat = 0.4
-    /// Lowest the pill's centre may sit: above bottom navigation, FABs and the primary button.
-    public static let maxYFraction: CGFloat = 0.68
 
     public static let surface = UIColor(red: 0x14 / 255, green: 0x17 / 255, blue: 0x1C / 255, alpha: 1)
     public static let sheetSurface = UIColor(red: 0x1C / 255, green: 0x20 / 255, blue: 0x27 / 255, alpha: 1)
     public static let onSurface = UIColor.white
     public static let onSurfaceMuted = UIColor(red: 0xAE / 255, green: 0xB4 / 255, blue: 0xBE / 255, alpha: 1)
-    public static let recordRing = UIColor(red: 0xC4 / 255, green: 0x2B / 255, blue: 0x1C / 255, alpha: 1)
     public static let recordAccent = UIColor(red: 0xFF / 255, green: 0x8A / 255, blue: 0x7E / 255, alpha: 1)
-
-    public static func snapsLeft(centerX: CGFloat, containerWidth: CGFloat) -> Bool {
-        centerX < containerWidth / 2
-    }
-
-    public static func dockedLeft(
-        onLeft: Bool, pillWidth: CGFloat, containerWidth: CGFloat,
-        insetLeft: CGFloat = 0, insetRight: CGFloat = 0
-    ) -> CGFloat {
-        onLeft ? insetLeft + edgeMargin : containerWidth - insetRight - edgeMargin - pillWidth
-    }
-
-    public static func clampTop(
-        _ top: CGFloat, containerHeight: CGFloat,
-        insetTop: CGFloat = 0, insetBottom: CGFloat = 0, pillHeight: CGFloat = pillHeight
-    ) -> CGFloat {
-        let lower = insetTop + edgeMargin
-        let bandBottom = min(
-            containerHeight * maxYFraction + pillHeight / 2,
-            containerHeight - insetBottom - edgeMargin
-        )
-        let upper = max(bandBottom - pillHeight, lower)
-        return min(max(top, lower), upper)
-    }
-
-    public static func top(
-        forFraction fraction: CGFloat, containerHeight: CGFloat,
-        insetTop: CGFloat = 0, insetBottom: CGFloat = 0
-    ) -> CGFloat {
-        clampTop(
-            containerHeight * min(max(fraction, 0), 1) - pillHeight / 2,
-            containerHeight: containerHeight, insetTop: insetTop, insetBottom: insetBottom
-        )
-    }
-
-    public static func fraction(forTop top: CGFloat, containerHeight: CGFloat) -> CGFloat {
-        guard containerHeight > 0 else { return defaultYFraction }
-        return min(max((top + pillHeight / 2) / containerHeight, 0), 1)
-    }
 
     /// `mm:ss`, minutes not capped at 59.
     public static func formatElapsed(ms: Int64) -> String {
         let total = max(ms, 0) / 1000
         return String(format: "%02lld:%02lld", total / 60, total % 60)
-    }
-
-    public static func accessibilityValue(recording: Bool, elapsedMs: Int64) -> String {
-        guard recording else { return "Not recording" }
-        let total = max(elapsedMs, 0) / 1000
-        return "Recording, \(total / 60) minutes \(total % 60) seconds"
     }
 }

@@ -7,7 +7,7 @@ import MachO
 /// A Swift trap is a bare SIGTRAP; its message goes to stderr and to a `__crash_info` section that
 /// Apple's crash reporter reads from the dead process. This reads the same place. The addresses are
 /// looked up at install time, because walking the loaded images is not safe inside a handler.
-enum TFCrashMessage {
+enum CrashMessage {
 
     /// The libraries whose message explains the crash. libsystem_c is left out: "abort() called" says
     /// what the signal already did, and would hide a better one.

@@ -8,13 +8,13 @@ import UIKit
 /// awful to debug. A recognizer with `cancelsTouchesInView = false` and
 /// `delaysTouchesEnded = false` observes without participating: it cannot swallow a touch, cannot
 /// delay one, and cannot change what the app receives.
-public final class TFTouchObserver: NSObject {
+public final class TouchObserver: NSObject {
 
-    private weak var core: TFCrashCore?
-    private weak var qaBridge: TFQaBridge?
+    private weak var core: CrashCore?
+    private weak var qaBridge: QaBridge?
     private var observedWindows = NSHashTable<UIWindow>.weakObjects()
 
-    public init(core: TFCrashCore, qaBridge: TFQaBridge? = nil) {
+    public init(core: CrashCore, qaBridge: QaBridge? = nil) {
         self.core = core
         self.qaBridge = qaBridge
         super.init()
@@ -44,7 +44,7 @@ public final class TFTouchObserver: NSObject {
     private func attach(to window: UIWindow) {
         // Never observe our own overlay: a tap in the QA menu is not a step in anyone's repro,
         // and capturing a frame of it would put the QA menu in the replay.
-        guard !(window is TFQaOverlayWindow) else { return }
+        guard !(window is QaOverlayWindow) else { return }
         guard !observedWindows.contains(window) else { return }
         observedWindows.add(window)
 
@@ -62,9 +62,9 @@ public final class TFTouchObserver: NSObject {
 
         let location = recognizer.location(in: window)
         let target = window.hitTest(location, with: nil)
-        let targetLabel = TFTapTarget.name(for: target)
+        let targetLabel = TapTarget.name(for: target)
 
-        let touch = TFTouch(
+        let touch = Touch(
             x: Float(location.x),
             y: Float(location.y),
             target: targetLabel
@@ -90,8 +90,8 @@ public final class TFTouchObserver: NSObject {
     @discardableResult
     public func captureFrame(
         window: UIWindow,
-        trigger: TFKitCaptureTrigger,
-        touch: TFTouch?
+        trigger: KitCaptureTrigger,
+        touch: Touch?
     ) -> Int64? {
         guard let core else { return nil }
 
@@ -112,7 +112,7 @@ public final class TFTouchObserver: NSObject {
         }
 
         let startedAt = DispatchTime.now().uptimeNanoseconds
-        guard let result = TFUIKitWireframeSerializer.serialize(
+        guard let result = UIKitWireframeSerializer.serialize(
             view: window,
             rules: core.activeRedactionRules()
         ) else {
@@ -143,11 +143,11 @@ public final class TFTouchObserver: NSObject {
     /// sampling. The cost is one extra tree walk per tap, only while a tester is recording.
     private func captureQaFrame(
         window: UIWindow,
-        trigger: TFKitCaptureTrigger,
-        touch: TFTouch?,
-        bridge: TFQaBridge
+        trigger: KitCaptureTrigger,
+        touch: Touch?,
+        bridge: QaBridge
     ) {
-        guard let result = TFUIKitWireframeSerializer.serialize(
+        guard let result = UIKitWireframeSerializer.serialize(
             view: window,
             rules: core?.activeRedactionRules() ?? .strict
         ) else { return }
@@ -171,13 +171,13 @@ public final class TFTouchObserver: NSObject {
     /// Flutter surfaces Dart doesn't cover. Dead tap = nothing on the path takes taps; unknown
     /// inside SwiftUI and Flutter.
     private func reportUsageTap(location: CGPoint, target: UIView?, window: UIWindow) {
-        guard let usage = core as? TFUsageBridge, usage.usageIsCollecting else { return }
-        let info = TFUsageTapInfo.inspect(
+        guard let usage = core as? UsageBridge, usage.usageIsCollecting else { return }
+        let info = UsageTapInfo.inspect(
             target,
             window: window,
             maskedViews: qaBridge?.qaMaskedViews ?? [],
-            inMarkedRegion: TFSwiftUIMasking.covers(location, in: window),
-            swiftUIMasksMarked: TFSwiftUIMasking.masksMarked
+            inMarkedRegion: SwiftUIMasking.covers(location, in: window),
+            swiftUIMasksMarked: SwiftUIMasking.masksMarked
         )
         if info.flutter && usage.usageFlutterReportsTaps { return }
         let size = window.bounds.size
@@ -204,7 +204,7 @@ public final class TFTouchObserver: NSObject {
     }
 }
 
-extension TFTouchObserver: UIGestureRecognizerDelegate {
+extension TouchObserver: UIGestureRecognizerDelegate {
     /// Never take priority over the app's own gestures, and never block them.
     public func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer,

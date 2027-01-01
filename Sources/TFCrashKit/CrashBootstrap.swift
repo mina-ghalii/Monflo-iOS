@@ -3,8 +3,8 @@ import Network
 import UIKit
 
 /// Everything the Swift layer needs from the host at startup.
-public struct TFCrashBootstrapOptions {
-    /// The SDK's private directory — must match the Kotlin `TFFileStore` base directory.
+public struct CrashBootstrapOptions {
+    /// The SDK's private directory — must match the Kotlin `FileStore` base directory.
     public let rootDirectory: String
     public let installSignalHandlers: Bool
     public let enableMetricKit: Bool
@@ -23,7 +23,7 @@ public struct TFCrashBootstrapOptions {
     /// Register the QA network interceptor globally.
     ///
     /// Covers `URLSession.shared` and anything built on `.default`. A host with its own
-    /// `URLSessionConfiguration` must additionally call `TFQaURLProtocol.install(into:)` — the
+    /// `URLSessionConfiguration` must additionally call `QaURLProtocol.install(into:)` — the
     /// global list is not consulted for a custom configuration.
     public let interceptNetwork: Bool
 
@@ -33,17 +33,17 @@ public struct TFCrashBootstrapOptions {
     public let trackPerformance: Bool
 
     /// Time `URLSession` requests for performance monitoring (metadata only). Hooks
-    /// `URLSessionTask.resume`; see `TFPerfNetworkTracker` for what it does and does not touch.
+    /// `URLSessionTask.resume`; see `PerfNetworkTracker` for what it does and does not touch.
     public let trackNetworkPerformance: Bool
 
     /// Listen for the shake gesture, which opens the QA menu for testers and "Report a problem" for
     /// everyone else. On does not mean anything happens: the server's capture config decides per
     /// app and environment, and both are off by default. Turn it off when the app uses the shake
-    /// gesture for something else; `TFShakeReporter.shared.show()` still opens the same thing.
+    /// gesture for something else; `ShakeReporter.shared.show()` still opens the same thing.
     public let shakeToReport: Bool
 
     public init(
-        rootDirectory: String = TFCrashBootstrap.defaultRootDirectory(),
+        rootDirectory: String = CrashBootstrap.defaultRootDirectory(),
         installSignalHandlers: Bool = true,
         enableMetricKit: Bool = true,
         captureLifecycleFrames: Bool = true,
@@ -72,17 +72,17 @@ public struct TFCrashBootstrapOptions {
 /// Ordering matters and is not arbitrary:
 ///  1. **Convert pending native records first.** They were written by the previous process's
 ///     signal handler and must become `crash.json` before the Kotlin core scans for them.
-///  2. Start the Kotlin core (the caller does this, then hands us the `TFCrashCore`).
+///  2. Start the Kotlin core (the caller does this, then hands us the `CrashCore`).
 ///  3. Install handlers and observers for *this* process.
-public final class TFCrashBootstrap {
+public final class CrashBootstrap {
 
-    private let core: TFCrashCore
-    private let qaBridge: TFQaBridge?
-    private let perfBridge: TFPerfBridge?
-    private let options: TFCrashBootstrapOptions
-    private let touchObserver: TFTouchObserver
-    private let metricKit: TFMetricKitCollector
-    private var qaMenu: TFQaMenu?
+    private let core: CrashCore
+    private let qaBridge: QaBridge?
+    private let perfBridge: PerfBridge?
+    private let options: CrashBootstrapOptions
+    private let touchObserver: TouchObserver
+    private let metricKit: MetricKitCollector
+    private var qaMenu: QaMenu?
     private let pathMonitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "io.github.minaghalii.tfcrash.network")
 
@@ -96,17 +96,17 @@ public final class TFCrashBootstrap {
     /// - Parameter perfBridge: the performance half. Defaults to `core` when it conforms (the
     ///   Kotlin-backed bridge does); nil means no performance monitoring.
     public init(
-        core: TFCrashCore,
-        qaBridge: TFQaBridge? = nil,
-        perfBridge: TFPerfBridge? = nil,
-        options: TFCrashBootstrapOptions = .init()
+        core: CrashCore,
+        qaBridge: QaBridge? = nil,
+        perfBridge: PerfBridge? = nil,
+        options: CrashBootstrapOptions = .init()
     ) {
         self.core = core
         self.qaBridge = qaBridge
-        self.perfBridge = perfBridge ?? (core as? TFPerfBridge)
+        self.perfBridge = perfBridge ?? (core as? PerfBridge)
         self.options = options
-        self.touchObserver = TFTouchObserver(core: core, qaBridge: qaBridge)
-        self.metricKit = TFMetricKitCollector(core: core)
+        self.touchObserver = TouchObserver(core: core, qaBridge: qaBridge)
+        self.metricKit = MetricKitCollector(core: core)
     }
 
     /// Converts crash records left by the previous process.
@@ -115,9 +115,9 @@ public final class TFCrashBootstrap {
     /// reports runs before the records exist and the crash is reported a launch late.
     @discardableResult
     public static func convertPendingNativeCrashes(
-        rootDirectory: String = TFCrashBootstrap.defaultRootDirectory()
+        rootDirectory: String = CrashBootstrap.defaultRootDirectory()
     ) -> Int {
-        TFNativeCrashConverter.convertPending(rootDirectory: rootDirectory)
+        NativeCrashConverter.convertPending(rootDirectory: rootDirectory)
     }
 
     /// Installs handlers and observers for the current process.
@@ -139,11 +139,12 @@ public final class TFCrashBootstrap {
             persistBinaryImages(to: sessionDir)
 
             armedSessionDirectory = sessionDir
-            TFSignalHandler.install(
+            SignalHandler.install(
                 recordPath: (sessionDir as NSString).appendingPathComponent("crash.native")
             )
             installUncaughtExceptionHandler()
-            TFExceptionHandlerStore.recordPath =
+            ExceptionHandlerStore.core = core
+            ExceptionHandlerStore.recordPath =
                 (sessionDir as NSString).appendingPathComponent("crash.exception.json")
         }
 
@@ -153,13 +154,14 @@ public final class TFCrashBootstrap {
 
         // Before the touch observer: the first frame should already know its screen.
         if options.trackScreens {
-            TFScreenTracker.start(core: core)
+            ScreenTracker.start(core: core)
         }
 
         touchObserver.start()
         startQaModeIfConfigured()
         startShakeToReportIfConfigured()
         startPerformanceIfConfigured()
+        startTracingIfConfigured()
         observeLifecycle()
     }
 
@@ -190,10 +192,10 @@ public final class TFCrashBootstrap {
         // lives — a stack without it cannot be symbolicated.
         persistBinaryImages(to: sessionDir)
 
-        TFSignalHandler.rearm(
+        SignalHandler.rearm(
             recordPath: (sessionDir as NSString).appendingPathComponent("crash.native")
         )
-        TFExceptionHandlerStore.recordPath =
+        ExceptionHandlerStore.recordPath =
             (sessionDir as NSString).appendingPathComponent("crash.exception.json")
 
         armedSessionDirectory = sessionDir
@@ -201,11 +203,13 @@ public final class TFCrashBootstrap {
 
     public func stop() {
         touchObserver.stop()
-        TFPerfMonitor.shared.stop()
+        PerfMonitor.shared.stop()
+        TraceTracker.bridge = nil
+        ExceptionHandlerStore.core = nil
         metricKit.stop()
-        TFQaURLProtocol.isRecording = false
-        TFQaURLProtocol.sink = nil
-        TFQaURLProtocol.traceHeaders = nil
+        QaURLProtocol.isRecording = false
+        QaURLProtocol.sink = nil
+        QaURLProtocol.traceHeaders = nil
         qaBridge?.qaSetObserver(nil)
         DispatchQueue.main.async { [qaMenu] in qaMenu?.teardown() }
         pathMonitor.cancel()
@@ -228,11 +232,11 @@ public final class TFCrashBootstrap {
             // Registered for the life of the process, not at Start Session: registering
             // mid-flight would miss every request already in the air, and `canInit` is one
             // boolean read when nothing is recording.
-            TFQaURLProtocol.registerGlobally()
-            TFQaURLProtocol.sink = { [weak qaBridge] exchange in
+            QaURLProtocol.registerGlobally()
+            QaURLProtocol.sink = { [weak qaBridge] exchange in
                 qaBridge?.qaRecordNetwork(exchange)
             }
-            TFQaURLProtocol.traceHeaders = { [weak qaBridge] request in
+            QaURLProtocol.traceHeaders = { [weak qaBridge] request in
                 qaBridge?.qaTraceHeaders(
                     url: request.url?.absoluteString ?? "",
                     traceparent: request.value(forHTTPHeaderField: "traceparent"),
@@ -243,9 +247,9 @@ public final class TFCrashBootstrap {
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            let menu = TFQaMenu(bridge: qaBridge)
+            let menu = QaMenu(bridge: qaBridge)
             self.qaMenu = menu
-            TFShakeReporter.shared.install(menu: menu)
+            ShakeReporter.shared.install(menu: menu)
         }
     }
 
@@ -254,7 +258,7 @@ public final class TFCrashBootstrap {
     private func startShakeToReportIfConfigured() {
         guard let qaBridge else { return }
         let listen = options.shakeToReport
-        DispatchQueue.main.async { TFShakeReporter.shared.install(bridge: qaBridge, listen: listen) }
+        DispatchQueue.main.async { ShakeReporter.shared.install(bridge: qaBridge, listen: listen) }
     }
 
     /// App starts, screen TTID, frames, hangs and request timings. Collects nothing on its own —
@@ -262,12 +266,21 @@ public final class TFCrashBootstrap {
     private func startPerformanceIfConfigured() {
         guard options.trackPerformance, let perfBridge else { return }
         let start = { [options] in
-            TFPerfMonitor.shared.start(bridge: perfBridge, measureNetwork: options.trackNetworkPerformance)
+            PerfMonitor.shared.start(bridge: perfBridge, measureNetwork: options.trackNetworkPerformance)
         }
         if Thread.isMainThread { start() } else { DispatchQueue.main.async(execute: start) }
     }
 
-    /// `Library/Application Support/Monflo` — the same path the Kotlin `TFFileStore`
+    /// Trace headers on the app's own API requests. Adds nothing until the environment lists a host
+    /// and the person has consented; see `TraceTracker`.
+    private func startTracingIfConfigured() {
+        guard options.interceptNetwork, let trace = core as? TraceBridge else { return }
+        TraceTracker.bridge = trace
+        let install = { PerfNetworkTracker.install() }
+        if Thread.isMainThread { install() } else { DispatchQueue.main.async(execute: install) }
+    }
+
+    /// `Library/Application Support/Monflo` — the same path the Kotlin `FileStore`
     /// computes. Kept in one place here so the two cannot drift apart silently.
     public static func defaultRootDirectory() -> String {
         let base = FileManager.default
@@ -279,7 +292,7 @@ public final class TFCrashBootstrap {
     // MARK: - Private
 
     private func persistBinaryImages(to sessionDir: String) {
-        let images = TFBinaryImages.snapshot()
+        let images = BinaryImages.snapshot()
         guard let data = try? JSONEncoder().encode(images) else { return }
         let path = (sessionDir as NSString).appendingPathComponent("images.json")
         try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
@@ -293,10 +306,10 @@ public final class TFCrashBootstrap {
         guard !exceptionHandlerInstalled else { return }
         exceptionHandlerInstalled = true
 
-        TFExceptionHandlerStore.previous = NSGetUncaughtExceptionHandler()
+        ExceptionHandlerStore.previous = NSGetUncaughtExceptionHandler()
 
         NSSetUncaughtExceptionHandler { exception in
-            TFExceptionHandlerStore.handle(exception)
+            ExceptionHandlerStore.handle(exception)
         }
     }
 
@@ -304,38 +317,38 @@ public final class TFCrashBootstrap {
         let bundle = Bundle.main
         let screen = UIScreen.main
 
-        TFHostInfo.bundleId = bundle.bundleIdentifier ?? "unknown"
-        TFHostInfo.version = bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
-        TFHostInfo.build = bundle.infoDictionary?["CFBundleVersion"] as? String ?? "0"
-        TFHostInfo.buildId = TFBinaryImages.snapshot().first?.uuid
-        TFHostInfo.screenWidth = Float(screen.bounds.width)
-        TFHostInfo.screenHeight = Float(screen.bounds.height)
-        TFHostInfo.screenDensity = Float(screen.scale)
-        TFHostInfo.isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
-        TFHostInfo.isJailbroken = TFJailbreakCheck.isProbablyJailbroken()
+        HostInfo.bundleId = bundle.bundleIdentifier ?? "unknown"
+        HostInfo.version = bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
+        HostInfo.build = bundle.infoDictionary?["CFBundleVersion"] as? String ?? "0"
+        HostInfo.buildId = BinaryImages.snapshot().first?.uuid
+        HostInfo.screenWidth = Float(screen.bounds.width)
+        HostInfo.screenHeight = Float(screen.bounds.height)
+        HostInfo.screenDensity = Float(screen.scale)
+        HostInfo.isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+        HostInfo.isJailbroken = JailbreakCheck.isProbablyJailbroken()
 
         #if DEBUG
-        TFHostInfo.isDebugBuild = true
+        HostInfo.isDebugBuild = true
         #else
-        TFHostInfo.isDebugBuild = false
+        HostInfo.isDebugBuild = false
         #endif
 
         // Battery level is only meaningful once monitoring is on, and enabling it is a global
         // side effect on the host app. Read it if the app already wanted it; do not turn it on.
         if UIDevice.current.isBatteryMonitoringEnabled {
-            TFHostInfo.batteryLevel = UIDevice.current.batteryLevel
-            TFHostInfo.isCharging = UIDevice.current.batteryState == .charging
+            HostInfo.batteryLevel = UIDevice.current.batteryLevel
+            HostInfo.isCharging = UIDevice.current.batteryState == .charging
                 || UIDevice.current.batteryState == .full
         }
     }
 
     private func startNetworkMonitor() {
         pathMonitor.pathUpdateHandler = { [weak self] path in
-            TFHostInfo.networkAvailable = path.status == .satisfied
+            HostInfo.networkAvailable = path.status == .satisfied
             // `isExpensive` covers cellular and personal hotspot — exactly the connections a
             // driver pays for, which is what the unmetered-only upload policy is about.
-            TFHostInfo.networkUnmetered = path.status == .satisfied && !path.isExpensive
-            TFHostInfo.networkType = {
+            HostInfo.networkUnmetered = path.status == .satisfied && !path.isExpensive
+            HostInfo.networkType = {
                 if path.usesInterfaceType(.wifi) { return "wifi" }
                 if path.usesInterfaceType(.cellular) { return "cellular" }
                 if path.usesInterfaceType(.wiredEthernet) { return "ethernet" }
@@ -346,6 +359,21 @@ public final class TFCrashBootstrap {
             self?.core.onNetworkChange()
         }
         pathMonitor.start(queue: monitorQueue)
+    }
+
+    /// A wireframe of what is on screen now, from any thread. Not of a Flutter screen: this walk
+    /// sees one block there, and Dart's last frame says more.
+    public func requestFrame() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, UIApplication.shared.applicationState != .background,
+                  let window = Self.keyWindow(), !Self.hasFlutter(window) else { return }
+            self.touchObserver.captureFrame(window: window, trigger: .lifecycle, touch: nil)
+        }
+    }
+
+    private static func hasFlutter(_ view: UIView) -> Bool {
+        !view.isHidden && (String(describing: type(of: view)).hasPrefix("FlutterView")
+            || view.subviews.contains(where: hasFlutter))
     }
 
     private func observeLifecycle() {
@@ -369,9 +397,27 @@ public final class TFCrashBootstrap {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.core.onBackground()
+            self?.finishInBackground()
         }
     }
+
+    /// Asks for a few seconds after the app leaves the screen. Without them iOS freezes the
+    /// process while the last requests are on their way: a saved session would miss its end, and
+    /// the server would wait for a phone that said nothing.
+    private func finishInBackground() {
+        let app = UIApplication.shared
+        var task = UIBackgroundTaskIdentifier.invalid
+        let end = {
+            guard task != .invalid else { return }
+            app.endBackgroundTask(task)
+            task = .invalid
+        }
+        task = app.beginBackgroundTask(withName: "Monflo", expirationHandler: end)
+        core.onBackground()
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.backgroundSeconds, execute: end)
+    }
+
+    private static let backgroundSeconds = 8.0
 
     private static func keyWindow() -> UIWindow? {
         UIApplication.shared.connectedScenes
@@ -381,8 +427,8 @@ public final class TFCrashBootstrap {
     }
 }
 
-/// Mutable host state the Kotlin core reads. Mirrored into `TFIosHostInfo` by the bridge.
-public enum TFHostInfo {
+/// Mutable host state the Kotlin core reads. Mirrored into `IosHostInfo` by the bridge.
+public enum HostInfo {
     public nonisolated(unsafe) static var bundleId = "unknown"
     public nonisolated(unsafe) static var version = "unknown"
     public nonisolated(unsafe) static var build = "0"
@@ -415,24 +461,38 @@ public enum TFHostInfo {
 /// context, so the state it needs lives here. This path is less constrained than the signal
 /// handler — the Obj-C runtime is still functional when an exception goes uncaught — so ordinary
 /// Foundation calls are acceptable.
-enum TFExceptionHandlerStore {
+enum ExceptionHandlerStore {
     nonisolated(unsafe) static var previous: (@convention(c) (NSException) -> Void)?
     nonisolated(unsafe) static var recordPath: String?
+    nonisolated(unsafe) static weak var core: CrashCore?
 
     static func handle(_ exception: NSException) {
         defer { previous?(exception) }
         guard let recordPath else { return }
 
+        let timestampMs = Int64(Date().timeIntervalSince1970 * 1000)
         let payload: [String: Any] = [
             "type": exception.name.rawValue,
             "value": exception.reason ?? "",
             "frames": exception.callStackSymbols,
             "returnAddresses": exception.callStackReturnAddresses.map { "0x" + String($0.uintValue, radix: 16) },
-            "ts": Int64(Date().timeIntervalSince1970 * 1000),
+            "ts": timestampMs,
         ]
 
         guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
         try? data.write(to: URL(fileURLWithPath: recordPath), options: .atomic)
+
+        // The record is safe on disk. An uncaught exception, unlike a signal, leaves a process
+        // that still works, so the report can also go out now. The converter drops the record
+        // above when it finds the one this writes.
+        let directory = (recordPath as NSString).deletingLastPathComponent
+        _ = core?.recordUncaughtException(
+            type: exception.name.rawValue,
+            message: exception.reason,
+            stack: exception.callStackSymbols.joined(separator: "\n"),
+            timestampMs: timestampMs,
+            sessionId: (directory as NSString).lastPathComponent
+        )
     }
 }
 
@@ -440,7 +500,7 @@ enum TFExceptionHandlerStore {
 ///
 /// Not a security control: anything actively hiding defeats it trivially. It exists only because
 /// jailbroken devices produce disproportionate crash noise and it helps triage explain a cluster.
-enum TFJailbreakCheck {
+enum JailbreakCheck {
     static func isProbablyJailbroken() -> Bool {
         #if targetEnvironment(simulator)
         return false
@@ -471,14 +531,14 @@ enum TFJailbreakCheck {
 
 // MARK: - QA observation
 
-extension TFCrashBootstrap: TFQaObserver {
+extension CrashBootstrap: QaObserver {
     /// One observer, two jobs: update the QA menu, and arm or disarm the network interceptor.
     ///
     /// Both on the same transition, from the same callback, on purpose. Two observers of one
     /// state is two things that can disagree about it — and the disagreement worth avoiding here
     /// is "the menu says idle while the interceptor is still capturing request bodies".
-    public func qaStateChanged(_ state: TFKitQaState) {
-        TFQaURLProtocol.isRecording = (state == .recording || state == .starting)
+    public func qaStateChanged(_ state: KitQaState) {
+        QaURLProtocol.isRecording = (state == .recording || state == .starting)
         DispatchQueue.main.async { [weak self] in
             self?.qaMenu?.update(state: state)
         }
@@ -508,7 +568,7 @@ extension TFCrashBootstrap: TFQaObserver {
                 bridge.qaCaptureFailed()
                 return
             }
-            TFQaScreenshot.capture(scaleFactor: CGFloat(scale), maskedViews: bridge.qaMaskedViews) { result in
+            QaScreenshot.capture(scaleFactor: CGFloat(scale), rules: bridge.qaMaskRules) { result in
                 guard let result else {
                     bridge.qaCaptureFailed()
                     return
@@ -531,7 +591,7 @@ extension TFCrashBootstrap: TFQaObserver {
     public func qaRecordingNoticeRequested(_ message: String) {
         guard let bridge = qaBridge else { return }
         DispatchQueue.main.async {
-            TFQaMenu.presentRecordingNotice(message) { accepted in
+            QaMenu.presentRecordingNotice(message) { accepted in
                 bridge.qaAcknowledgeNotice(accepted)
             }
         }

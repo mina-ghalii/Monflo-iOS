@@ -17,7 +17,7 @@ import Foundation
 /// # What it does not see
 ///
 /// A session built with an explicit `URLSessionConfiguration` does not consult the global
-/// protocol list. Hosts that use one must call `TFQaURLProtocol.install(into:)`. `URLSession.shared`
+/// protocol list. Hosts that use one must call `QaURLProtocol.install(into:)`. `URLSession.shared`
 /// and anything on `.default` are covered by `registerGlobally()`.
 ///
 /// # Cost when idle
@@ -26,7 +26,7 @@ import Foundation
 /// registered for the life of the process because registering it at Start Session would miss
 /// every request already in flight — and because `URLProtocol.registerClass` mid-flight is
 /// exactly the sort of thing that behaves differently under load.
-public final class TFQaURLProtocol: URLProtocol {
+public final class QaURLProtocol: URLProtocol {
 
     /// Set by the bootstrap as recordings start and stop. Read on every request.
     ///
@@ -36,7 +36,7 @@ public final class TFQaURLProtocol: URLProtocol {
     nonisolated(unsafe) static var isRecording = false
 
     /// Supplied by the bootstrap. Called on a background queue.
-    nonisolated(unsafe) static var sink: ((TFQaHttpExchange) -> Void)?
+    nonisolated(unsafe) static var sink: ((QaHttpExchange) -> Void)?
 
     /// Supplied by the bootstrap: the trace headers to set on a request before it is re-issued.
     /// Nil, or an empty result, sends the request unchanged.
@@ -83,6 +83,14 @@ public final class TFQaURLProtocol: URLProtocol {
     private var addedHeaders: [String] = []
     /// The request was given back to the app's session; what this copy still reports is noise.
     private var handedBack = false
+    /// A redirect waiting for the rest of its own answer. See `willPerformHTTPRedirection`.
+    /// `answer` is what an app that refuses the redirect gets; nil means the request failed.
+    private var heldRedirect: (next: URLRequest, response: HTTPURLResponse, answer: URLResponse?)?
+    private var loadingThread: Thread?
+    private var loadingModes: [String] = []
+    /// A redirect's body is a line or two of HTML. Don't wait for a longer one.
+    private static let maxRedirectBodyBytes = 64 * 1024
+    private static let redirectDecisionSeconds: TimeInterval = 0.25
 
     /// Guards `stopped` and `proxyTask`: the body is read off the loading thread, so the app can
     /// cancel before there is a task to cancel.
@@ -102,11 +110,11 @@ public final class TFQaURLProtocol: URLProtocol {
 
     /// Registers globally. Call once, at startup.
     public static func registerGlobally() {
-        URLProtocol.registerClass(TFQaURLProtocol.self)
+        URLProtocol.registerClass(QaURLProtocol.self)
     }
 
     public static func unregisterGlobally() {
-        URLProtocol.unregisterClass(TFQaURLProtocol.self)
+        URLProtocol.unregisterClass(QaURLProtocol.self)
     }
 
     /// Inserts into a session configuration the host builds itself.
@@ -115,8 +123,8 @@ public final class TFQaURLProtocol: URLProtocol {
     /// networking layers — Alamofire, and any hand-rolled client with a custom timeout.
     public static func install(into configuration: URLSessionConfiguration) {
         var classes = configuration.protocolClasses ?? []
-        guard !classes.contains(where: { $0 == TFQaURLProtocol.self }) else { return }
-        classes.insert(TFQaURLProtocol.self, at: 0)
+        guard !classes.contains(where: { $0 == QaURLProtocol.self }) else { return }
+        classes.insert(QaURLProtocol.self, at: 0)
         configuration.protocolClasses = classes
     }
 
@@ -162,6 +170,8 @@ public final class TFQaURLProtocol: URLProtocol {
 
     public override func startLoading() {
         startedAt = Date()
+        loadingThread = Thread.current
+        loadingModes = [RunLoop.Mode.default.rawValue] + [RunLoop.current.currentMode?.rawValue].compactMap { $0 }
 
         guard let mutable = (request as NSURLRequest).mutableCopy() as? NSMutableURLRequest else {
             client?.urlProtocol(self, didFailWithError: URLError(.unknown))
@@ -224,6 +234,38 @@ public final class TFQaURLProtocol: URLProtocol {
         }
     }
 
+    private func scheduleRedirectReport() {
+        guard let loadingThread else { return }
+        perform(#selector(reportRedirect), on: loadingThread, with: nil, waitUntilDone: false, modes: loadingModes)
+    }
+
+    /// On the loading thread, where `stopLoading` runs too, so the two can't overlap.
+    @objc private func reportRedirect() {
+        guard let held = heldRedirect, !isStopped else { return }
+        client?.urlProtocol(self, wasRedirectedTo: held.next, redirectResponse: held.response)
+        perform(#selector(finishRefusedRedirect), with: nil, afterDelay: Self.redirectDecisionSeconds,
+                inModes: loadingModes.map { RunLoop.Mode($0) })
+    }
+
+    /// An app that follows the redirect has this load stopped, usually within a millisecond. Sent any
+    /// sooner, the rest can arrive just after that decision and be taken for the end of the request.
+    @objc private func finishRefusedRedirect() {
+        guard let held = heldRedirect, !isStopped else { return }
+        guard let answer = held.answer else {
+            client?.urlProtocol(self, didFailWithError: URLError(.clientCertificateRequired))
+            return
+        }
+        client?.urlProtocol(self, didReceive: answer, cacheStoragePolicy: .notAllowed)
+        if !responseData.isEmpty { client?.urlProtocol(self, didLoad: responseData) }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    private var isStopped: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return stopped
+    }
+
     public override func stopLoading() {
         stateLock.lock()
         stopped = true
@@ -250,7 +292,7 @@ public final class TFQaURLProtocol: URLProtocol {
         let captured = responseData.count <= Self.maxCapturedBodyBytes ? responseData : nil
 
         sink(
-            TFQaHttpExchange(
+            QaHttpExchange(
                 method: request.httpMethod ?? "GET",
                 url: request.url?.absoluteString ?? "",
                 statusCode: response?.statusCode,
@@ -269,7 +311,7 @@ public final class TFQaURLProtocol: URLProtocol {
     }
 }
 
-extension TFQaURLProtocol: URLSessionDataDelegate {
+extension QaURLProtocol: URLSessionDataDelegate {
 
     public func urlSession(
         _ session: URLSession,
@@ -278,11 +320,18 @@ extension TFQaURLProtocol: URLSessionDataDelegate {
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
         capturedResponse = response as? HTTPURLResponse
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if heldRedirect == nil {
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        }
         completionHandler(.allow)
     }
 
     public func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        if heldRedirect != nil {
+            responseData.append(data)
+            if responseData.count > Self.maxRedirectBodyBytes { dataTask.cancel() }
+            return
+        }
         // Forwarded to the client first, unconditionally. Whatever the recorder does with the
         // bytes, the host app's request must behave exactly as it would have without us.
         client?.urlProtocol(self, didLoad: data)
@@ -293,6 +342,12 @@ extension TFQaURLProtocol: URLSessionDataDelegate {
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard !handedBack else { return }
+        if heldRedirect != nil, !isStopped {
+            // The redirect did arrive, so a body that was cut short is no error for the app.
+            publish(error: nil)
+            scheduleRedirectReport()
+            return
+        }
         if let error {
             client?.urlProtocol(self, didFailWithError: error)
         } else {
@@ -314,10 +369,13 @@ extension TFQaURLProtocol: URLSessionDataDelegate {
         let next = (request as NSURLRequest).mutableCopy() as! NSMutableURLRequest
         URLProtocol.removeProperty(forKey: Self.handledKey, in: next)
         addedHeaders.forEach { next.setValue(nil, forHTTPHeaderField: $0) }
-        client?.urlProtocol(self, wasRedirectedTo: next as URLRequest, redirectResponse: response)
-
-        // Finish with the redirect itself. When the app follows it, this load is stopped and the
-        // client ignores the rest; when the app refuses it, this response is what it asked for.
+        // Told to the app only once this answer is complete, all in one go. When the app follows the
+        // redirect, URLSession drops what came with it and goes on. What comes later, after the app
+        // decided, it takes for the end of the whole request: the app then gets the redirect itself,
+        // or neither a response nor an error, which crashes `await session.data(for:)`.
+        // When the app refuses the redirect, this response is what it asked for.
+        capturedResponse = response
+        heldRedirect = (next as URLRequest, response, response)
         completionHandler(nil)
     }
 
@@ -342,7 +400,7 @@ extension TFQaURLProtocol: URLSessionDataDelegate {
             }
             return
         }
-        let relay = TFQaChallengeRelay(completionHandler)
+        let relay = QaChallengeRelay(completionHandler)
         client.urlProtocol(self, didReceive: URLAuthenticationChallenge(authenticationChallenge: challenge, sender: relay))
     }
 
@@ -351,7 +409,7 @@ extension TFQaURLProtocol: URLSessionDataDelegate {
     /// Done as a redirect to the same address, the one way a `URLProtocol` can say "ask again".
     /// False when the request cannot be sent twice.
     private func handBack(_ challenge: URLAuthenticationChallenge) -> Bool {
-        guard let client, let url = request.url, request.httpBodyStream == nil || requestBody != nil,
+        guard let url = request.url, request.httpBodyStream == nil || requestBody != nil,
               let redirect = HTTPURLResponse(url: url, statusCode: 307, httpVersion: "HTTP/1.1",
                                              headerFields: ["Location": url.absoluteString]) else { return false }
         handedBack = true
@@ -361,19 +419,11 @@ extension TFQaURLProtocol: URLSessionDataDelegate {
 
         let next = (request as NSURLRequest).mutableCopy() as! NSMutableURLRequest
         if let requestBody { next.httpBody = requestBody }
-        client.urlProtocol(self, wasRedirectedTo: next as URLRequest, redirectResponse: redirect)
-
         // For an app that refuses redirects: the server's answer, as it would have been without us.
+        heldRedirect = (next as URLRequest, redirect, challenge.failureResponse)
         capturedResponse = challenge.failureResponse as? HTTPURLResponse
-        if let response = challenge.failureResponse {
-            client.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client.urlProtocolDidFinishLoading(self)
-            publish(error: nil)
-        } else {
-            let error = URLError(.clientCertificateRequired)
-            client.urlProtocol(self, didFailWithError: error)
-            publish(error: error)
-        }
+        publish(error: challenge.failureResponse == nil ? URLError(.clientCertificateRequired) : nil)
+        scheduleRedirectReport()
         return true
     }
 
@@ -389,7 +439,7 @@ extension TFQaURLProtocol: URLSessionDataDelegate {
 }
 
 /// Turns the answer to a relayed authentication challenge back into a completion handler call.
-private final class TFQaChallengeRelay: NSObject, URLAuthenticationChallengeSender {
+private final class QaChallengeRelay: NSObject, URLAuthenticationChallengeSender {
     typealias Completion = (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     private let lock = NSLock()
     private var completion: Completion?

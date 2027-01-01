@@ -1,37 +1,37 @@
 import Foundation
 
-/// Semantic node types. Mirrors `TFWireframeNodeType` in the shared Kotlin core.
-public enum TFNodeType: String, Codable {
+/// Semantic node types. Mirrors `WireframeNodeType` in the shared Kotlin core.
+public enum NodeType: String, Codable {
     case container, text, input, button, image, `switch`, progress, list, web, opaque, unknown
 }
 
-/// Why a frame was captured. Mirrors `TFCaptureTrigger` in the shared Kotlin core.
+/// Why a frame was captured. Mirrors `CaptureTrigger` in the shared Kotlin core.
 ///
-/// The `TFKit` prefix is not decoration: the Kotlin framework exports its own
-/// `TFCaptureTrigger`, and because the Kotlin *class* `Monflo` shadows its own
-/// *module* name, `Monflo.TFCaptureTrigger` does not resolve. Distinct names are
+/// The `Kit` prefix is not decoration: the Kotlin framework exports its own
+/// `CaptureTrigger`, and because the Kotlin *class* `Monflo` shadows its own
+/// *module* name, `Monflo.CaptureTrigger` does not resolve. Distinct names are
 /// the only way for the bridge to refer to both.
-public enum TFKitCaptureTrigger: String, Codable {
+public enum KitCaptureTrigger: String, Codable {
     case tap, navigation, periodic, manual, lifecycle
 }
 
-/// How much content may leave the device. Mirrors `TFMaskLevel` in the shared Kotlin core.
-public enum TFKitMaskLevel: String, Codable {
+/// How much content may leave the device. Mirrors `MaskLevel` in the shared Kotlin core.
+public enum KitMaskLevel: String, Codable {
     case maskAll = "MASK_ALL"
     case maskUserInput = "MASK_USER_INPUT"
     case maskNone = "MASK_NONE"
 }
 
-/// The subset of `TFRedactionPolicy` the UIKit serializer needs.
-public struct TFRedactionRules {
-    public let maskLevel: TFKitMaskLevel
+/// The subset of `RedactionPolicy` the UIKit serializer needs.
+public struct RedactionRules {
+    public let maskLevel: KitMaskLevel
     public let maskImages: Bool
     public let screenDenylist: Set<String>
     public let textAllowlist: Set<String>
     public let labelDenylist: Set<String>
 
     public init(
-        maskLevel: TFKitMaskLevel = .maskAll,
+        maskLevel: KitMaskLevel = .maskAll,
         maskImages: Bool = true,
         screenDenylist: Set<String> = [],
         textAllowlist: Set<String> = [],
@@ -44,7 +44,7 @@ public struct TFRedactionRules {
         self.labelDenylist = labelDenylist
     }
 
-    /// Mirrors `TFRedactionPolicy.allowsTextFor`. The denylist always wins; under `.maskAll` only
+    /// Mirrors `RedactionPolicy.allowsTextFor`. The denylist always wins; under `.maskAll` only
     /// an explicit allowlist entry permits text, so unlabelled text can never be captured.
     public func allowsText(label: String?, isUserInput: Bool) -> Bool {
         if let label, labelDenylist.contains(label) { return false }
@@ -67,12 +67,12 @@ public struct TFRedactionRules {
         return screenDenylist.contains { $0.caseInsensitiveCompare(screenName) == .orderedSame }
     }
 
-    public static let strict = TFRedactionRules()
+    public static let strict = RedactionRules()
 }
 
 /// A redacted view-tree node. Keys are short deliberately — see the Kotlin model for why.
-public struct TFNode: Codable {
-    public let t: TFNodeType
+public struct Node: Codable {
+    public let t: NodeType
     public let x: Float
     public let y: Float
     public let w: Float
@@ -86,13 +86,13 @@ public struct TFNode: Codable {
     public var n: Int?
     public var ts: Float?
     public var id: String?
-    public var c: [TFNode]
+    public var c: [Node]
 
     public init(
-        t: TFNodeType, x: Float, y: Float, w: Float, h: Float,
+        t: NodeType, x: Float, y: Float, w: Float, h: Float,
         bg: String? = nil, fg: String? = nil, r: Float = 0, o: Float = 1,
         m: Bool = true, s: String? = nil, n: Int? = nil, ts: Float? = nil,
-        id: String? = nil, c: [TFNode] = []
+        id: String? = nil, c: [Node] = []
     ) {
         self.t = t; self.x = x; self.y = y; self.w = w; self.h = h
         self.bg = bg; self.fg = fg; self.r = r; self.o = o
@@ -101,7 +101,7 @@ public struct TFNode: Codable {
     }
 }
 
-public struct TFTouch: Codable {
+public struct Touch: Codable {
     public let x: Float
     public let y: Float
     public let target: String?
@@ -115,27 +115,27 @@ public struct TFTouch: Codable {
 ///
 /// Keeping this a protocol is what lets the signal handler and the view-tree walker be built and
 /// tested without the Kotlin XCFramework in the loop.
-public protocol TFCrashCore: AnyObject {
+public protocol CrashCore: AnyObject {
     var isStarted: Bool { get }
 
     /// Redaction rules currently in force.
-    func activeRedactionRules() -> TFRedactionRules
+    func activeRedactionRules() -> RedactionRules
 
     /// Returns a sequence number if a frame should be captured, else nil.
-    func beginFrameCapture(trigger: TFKitCaptureTrigger) -> Int64?
+    func beginFrameCapture(trigger: KitCaptureTrigger) -> Int64?
 
     /// Releases the in-flight guard when no frame will be produced after all.
     func abandonFrame()
 
     func submitFrame(
         sequence: Int64,
-        root: TFNode,
-        trigger: TFKitCaptureTrigger,
+        root: Node,
+        trigger: KitCaptureTrigger,
         width: Float,
         height: Float,
         density: Float,
         orientation: String?,
-        touch: TFTouch?,
+        touch: Touch?,
         captureCostMs: Int64
     )
 
@@ -149,10 +149,18 @@ public protocol TFCrashCore: AnyObject {
     /// Reports a diagnostic recovered after the fact — a MetricKit payload, say.
     func recordPostMortem(type: String, message: String?, diagnostic: String?, timestampMs: Int64)
 
+    /// An uncaught `NSException`, on the thread that is about to abort. Writes the report into the
+    /// current session and tries to send it before the process ends, for a bounded time.
+    ///
+    /// Returns false when it was not written there: there is no session yet, or `sessionId` (the
+    /// one the crash handlers write into) is another one. The record already on disk is then
+    /// reported on the next launch, as before.
+    func recordUncaughtException(type: String, message: String?, stack: String, timestampMs: Int64, sessionId: String) -> Bool
+
     func onForeground()
     func onBackground()
 
-    /// The network path changed; `TFHostInfo`'s network fields already hold the new state.
+    /// The network path changed; `HostInfo`'s network fields already hold the new state.
     ///
     /// Called on the network monitor's queue. The core must re-read the host info here: it only
     /// copies it once at start, which is before the monitor's first answer, so without this the
@@ -161,6 +169,16 @@ public protocol TFCrashCore: AnyObject {
     func onNetworkChange()
 }
 
-public extension TFCrashCore {
+public extension CrashCore {
     func onNetworkChange() {}
+    func recordUncaughtException(type: String, message: String?, stack: String, timestampMs: Int64, sessionId: String) -> Bool { false }
+}
+
+/// The app's log, as the Flutter plugin needs it: found with `core as? LogBridge`. Swift code
+/// calls `MonfloLog` instead.
+public protocol LogBridge: AnyObject {
+    /// `level` is `debug`, `info`, `warning` or `error`.
+    func writeLog(
+        level: String, message: String, stack: String?, attributes: [String: String], logger: String?, traceId: String?
+    )
 }

@@ -2,7 +2,7 @@ import UIKit
 
 /// Which views are painted over before a QA screenshot or video frame is encoded.
 ///
-/// Mirrors `TFQaPixelMask` in the shared Kotlin core (this package has no Kotlin dependency);
+/// Mirrors `QaPixelMask` in the shared Kotlin core (this package has no Kotlin dependency);
 /// the tests assert the same cases. Applies to **every** pixel capture, the tester's button
 /// included:
 ///
@@ -11,13 +11,31 @@ import UIKit
 ///  - every view whose class (or any superclass) or `accessibilityIdentifier` equals an entry
 ///    of the capture config's `maskedViews`, ignoring case and surrounding whitespace.
 ///
+/// On top of those, `hidesText` and `hidesImages` hide the rest of the text and the pictures,
+/// blurred unless `solidStyle`. This is what production uses. An app can show a harmless view
+/// again (`MonfloMask.unmask`, `monfloUnmasked()`), but never one of the three above.
+///
 /// Exact matches, not substrings: `Field` matching every `*Field` would black out the whole
 /// screen, and a useless screenshot is one testers route around by turning capture off.
-public struct TFQaPixelMaskRules {
+public struct QaPixelMaskRules {
 
     private let entries: Set<String>
+    public let hidesText: Bool
+    public let hidesImages: Bool
+    public let solidStyle: Bool
 
-    public init(maskedViews: [String]) {
+    /// Whether anything beyond inputs and named views is hidden.
+    public var hidesContent: Bool { hidesText || hidesImages }
+
+    public init(
+        maskedViews: [String],
+        hidesText: Bool = false,
+        hidesImages: Bool = false,
+        solidStyle: Bool = false
+    ) {
+        self.hidesText = hidesText
+        self.hidesImages = hidesImages
+        self.solidStyle = solidStyle
         entries = Set(
             maskedViews
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
@@ -45,9 +63,24 @@ public struct TFQaPixelMaskRules {
     /// Opaque, neutral `#1F2328`. Reads as "deliberately hidden" rather than "failed to load".
     public static let fillColor = UIColor(red: 0x1F / 255, green: 0x23 / 255, blue: 0x28 / 255, alpha: 1)
 
+    /// A blurred region keeps one averaged, rounded colour per square of at least this size: taller
+    /// than a line of text and wider than several letters.
+    public static let blurCell: CGFloat = 32
+
+    /// Text taller than this would survive `blurCell`, so it gets an opaque block.
+    public static let maxBlurredTextSize: CGFloat = 28
+
+    /// How many times to halve an image so that one pixel covers a whole blur cell.
+    static func blurHalvings(pixelsPerPoint: CGFloat) -> Int {
+        let cell = blurCell * (pixelsPerPoint > 0 ? pixelsPerPoint : 1)
+        var halvings = 0
+        while CGFloat(1 << halvings) < cell, halvings < 10 { halvings += 1 }
+        return halvings
+    }
+
     /// View rectangles → image rectangles: scaled, expanded outwards to whole pixels (rounding
     /// inwards would leave a sliver of a signature at the edge), clipped to the image, empties
-    /// dropped. Mirrors `TFQaPixelMask.toImageRects`.
+    /// dropped. Mirrors `QaPixelMask.toImageRects`.
     public static func imageRects(_ rects: [CGRect], scale: CGFloat, imageSize: CGSize) -> [CGRect] {
         guard scale > 0, imageSize.width > 0, imageSize.height > 0 else { return [] }
         return rects.compactMap { rect in
@@ -62,9 +95,35 @@ public struct TFQaPixelMaskRules {
     }
 }
 
-/// The QA menu's colours and copy rules. Mirrors `TFQaMenuStyle` in the shared Kotlin core; the
+/// What to hide in one picture: `solid` under an opaque block, `soft` blurred beyond reading.
+public struct QaMasks: Equatable {
+    public var solid: [CGRect]
+    public var soft: [CGRect]
+
+    public init(solid: [CGRect] = [], soft: [CGRect] = []) {
+        self.solid = solid
+        self.soft = soft
+    }
+
+    static func + (a: QaMasks, b: QaMasks) -> QaMasks {
+        QaMasks(solid: a.solid + b.solid, soft: a.soft + b.soft)
+    }
+
+    func offsetBy(dx: CGFloat, dy: CGFloat) -> QaMasks {
+        QaMasks(
+            solid: solid.map { $0.offsetBy(dx: dx, dy: dy) }, soft: soft.map { $0.offsetBy(dx: dx, dy: dy) }
+        )
+    }
+
+    /// `soft` painted like `solid`, for a config whose style is a plain block.
+    func styled(_ rules: QaPixelMaskRules) -> QaMasks {
+        rules.solidStyle ? QaMasks(solid: solid + soft) : self
+    }
+}
+
+/// The QA menu's colours and copy rules. Mirrors `QaMenuStyle` in the shared Kotlin core; the
 /// tests assert the same numbers.
-public enum TFQaMenuStyle {
+public enum QaMenuStyle {
     public static let sheetRowHeight: CGFloat = 48
 
     public static let surface = UIColor(red: 0x14 / 255, green: 0x17 / 255, blue: 0x1C / 255, alpha: 1)

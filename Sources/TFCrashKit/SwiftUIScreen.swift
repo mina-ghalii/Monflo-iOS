@@ -23,14 +23,14 @@ public extension View {
     /// Names are developer-chosen identifiers, like every Monflo screen name: never put user
     /// content (a load number, a name) in one.
     func monfloScreen(_ name: String) -> some View {
-        modifier(TFMonfloScreenModifier(name: name))
+        modifier(MonfloScreenModifier(name: name))
     }
 }
 
-struct TFMonfloScreenModifier: ViewModifier {
+struct MonfloScreenModifier: ViewModifier {
     let name: String
     @State private var token: Int?
-    @State private var load = TFSwiftUIScreenLoad()
+    @State private var load = SwiftUIScreenLoad()
 
     func body(content: Content) -> some View {
         load.begin(name)
@@ -39,24 +39,24 @@ struct TFMonfloScreenModifier: ViewModifier {
                 load.appeared()
                 // SwiftUI can deliver onAppear twice without an onDisappear in between; never
                 // leave the first push behind.
-                if let token { TFScreenTracker.popExplicit(token) }
-                token = TFScreenTracker.pushExplicit(name)
+                if let token { ScreenTracker.popExplicit(token) }
+                token = ScreenTracker.pushExplicit(name)
             }
             .onDisappear {
-                if let token { TFScreenTracker.popExplicit(token) }
+                if let token { ScreenTracker.popExplicit(token) }
                 token = nil
             }
             .onChange(of: name) { newName in
                 guard let current = token else { return }
-                TFScreenTracker.popExplicit(current)
-                token = TFScreenTracker.pushExplicit(newName)
+                ScreenTracker.popExplicit(current)
+                token = ScreenTracker.pushExplicit(newName)
             }
     }
 }
 
 /// Times one SwiftUI screen's first load (`screen_ttid`). A reference, so that noting the start
 /// from `body` is not a state change and never makes SwiftUI evaluate the view again.
-final class TFSwiftUIScreenLoad {
+final class SwiftUIScreenLoad {
     private var asked = false
     private var pending: (name: String, began: CFTimeInterval)?
 
@@ -65,14 +65,14 @@ final class TFSwiftUIScreenLoad {
         guard !asked else { return }
         asked = true
         let clean = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
-        guard !clean.isEmpty, let began = TFPerfMonitor.swiftUIScreenBegan(clean) else { return }
+        guard !clean.isEmpty, let began = PerfMonitor.swiftUIScreenBegan(clean) else { return }
         pending = (clean, began)
     }
 
     func appeared() {
         guard let load = pending else { return }
         pending = nil
-        TFPerfMonitor.swiftUIScreenAppeared(load.name, began: load.began)
+        PerfMonitor.swiftUIScreenAppeared(load.name, began: load.began)
     }
 }
 
@@ -80,8 +80,8 @@ final class TFSwiftUIScreenLoad {
 ///
 /// The current screen is the top pushed name while SwiftUI is in front (something was pushed,
 /// or a hosting controller appeared more recently than any other controller), and otherwise the
-/// name of the last UIKit controller that appeared. Pure logic; `TFScreenTracker` locks around it.
-struct TFScreenNameStack {
+/// name of the last UIKit controller that appeared. Pure logic; `ScreenTracker` locks around it.
+struct ScreenNameStack {
     private(set) var entries: [(token: Int, name: String)] = []
     private(set) var hostName: String?
     private var nextToken = 1

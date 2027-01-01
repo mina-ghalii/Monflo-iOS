@@ -15,8 +15,8 @@ import UIKit
 /// completely transparent to touches everywhere else. It is key only while one of our dialogs is
 /// up, whose text fields need it: a window that steals key status changes which keyboard the host
 /// sees, breaks first-responder chains, and hides the host from VoiceOver and UI tests. A tap on
-/// the menu would otherwise be enough to take it; `TFQaMenu` hands it back after a dialog.
-final class TFQaOverlayWindow: UIWindow {
+/// the menu would otherwise be enough to take it; `QaMenu` hands it back after a dialog.
+final class QaOverlayWindow: UIWindow {
     var acceptsKey = true
 
     @available(iOS 15.0, *)
@@ -31,7 +31,7 @@ final class TFQaOverlayWindow: UIWindow {
 }
 
 /// Holds the menu. Deliberately empty of chrome so nothing shifts the host's layout.
-final class TFQaOverlayViewController: UIViewController {
+final class QaOverlayViewController: UIViewController {
     override func loadView() {
         view = UIView()
         view.backgroundColor = .clear
@@ -40,7 +40,7 @@ final class TFQaOverlayViewController: UIViewController {
 
 /// The QA menu: a dark bottom sheet, opened by shaking the phone.
 ///
-/// Nothing is on screen until the shake: no button floats over the host's UI. `TFShakeReporter`
+/// Nothing is on screen until the shake: no button floats over the host's UI. `ShakeReporter`
 /// owns the gesture and asks this for the menu first.
 ///
 /// # Design
@@ -48,19 +48,19 @@ final class TFQaOverlayViewController: UIViewController {
 /// The menu never adopts the host app's style — fixed dark surfaces and dark alerts — because a QA
 /// control that looks like part of the app is one a tester or a screenshot reviewer mistakes for
 /// the app. 48 pt rows; End asks once; success gives the portal link with Copy and Share.
-/// Colours: `TFQaMenuStyle`, which mirrors the shared Kotlin object of the same name.
+/// Colours: `QaMenuStyle`, which mirrors the shared Kotlin object of the same name.
 ///
 /// # Who gets it
 ///
 /// Only when `qaIsAvailable` — the server armed QA mode *and* the host unlocked it — never merely
 /// because something is recording. A driver whose phone records automatically gets no menu.
 @MainActor
-public final class TFQaMenu: NSObject {
+public final class QaMenu: NSObject {
 
-    private weak var bridge: TFQaBridge?
-    private var window: TFQaOverlayWindow?
+    private weak var bridge: QaBridge?
+    private var window: QaOverlayWindow?
     private weak var hostKeyWindow: UIWindow?
-    private var sheet: TFQaSheetView?
+    private var sheet: QaSheetView?
     private var dialogUp = false
     /// Toasts and flashes on screen. The window goes when the last of them does.
     private var transients = 0
@@ -71,17 +71,17 @@ public final class TFQaMenu: NSObject {
 
     private static let reporterKey = "io.github.minaghalii.tfcrash.qa.reporter"
 
-    public init(bridge: TFQaBridge) {
+    public init(bridge: QaBridge) {
         self.bridge = bridge
         super.init()
     }
 
-    /// Called by `TFCrashBootstrap`, which owns observation of the bridge.
+    /// Called by `CrashBootstrap`, which owns observation of the bridge.
     ///
     /// The menu deliberately does not register itself: the bootstrap also has to flip
-    /// `TFQaURLProtocol.isRecording` on the same transition, and two observers of one state are
+    /// `QaURLProtocol.isRecording` on the same transition, and two observers of one state are
     /// two things that can disagree about it.
-    public func update(state: TFKitQaState) {
+    public func update(state: KitQaState) {
         switch state {
         case .starting:
             portalURL = nil
@@ -132,13 +132,13 @@ public final class TFQaMenu: NSObject {
     private func install() {
         guard window == nil, let scene = Self.activeScene() else { return }
 
-        let window = TFQaOverlayWindow(windowScene: scene)
+        let window = QaOverlayWindow(windowScene: scene)
         window.backgroundColor = .clear
         // Above alerts (1000) so the menu is usable while a modal is up — a tester needs to
         // screenshot the error dialog, which is exactly when it is on screen.
         window.windowLevel = .alert + 1
         window.overrideUserInterfaceStyle = .dark
-        window.rootViewController = TFQaOverlayViewController()
+        window.rootViewController = QaOverlayViewController()
         window.acceptsKey = false
         window.isHidden = false
         self.window = window
@@ -156,15 +156,15 @@ public final class TFQaMenu: NSObject {
         return Int64(Date().timeIntervalSince1970 * 1000) - started
     }
 
-    private func elapsedLine() -> String { "Recording · " + TFQaMenuStyle.formatElapsed(ms: elapsedMs()) }
+    private func elapsedLine() -> String { "Recording · " + QaMenuStyle.formatElapsed(ms: elapsedMs()) }
 
     private var container: UIView? { window?.rootViewController?.view }
 
     // ---------------------------------------------------------------- sheets
 
-    private func openActions(bridge: TFQaBridge, reportProblem: (() -> Void)?) {
+    private func openActions(bridge: QaBridge, reportProblem: (() -> Void)?) {
         let recording = bridge.qaIsRecording
-        var rows: [TFQaSheetView.Row] = []
+        var rows: [QaSheetView.Row] = []
         if recording {
             rows.append(.init(title: "Take screenshot", hint: "Captures this screen, with inputs masked") { [weak self] in
                 self?.takeScreenshot()
@@ -223,13 +223,13 @@ public final class TFQaMenu: NSObject {
         )
     }
 
-    private func openSheet(title: String, subtitle: String, link: String?, rows: [TFQaSheetView.Row]) {
+    private func openSheet(title: String, subtitle: String, link: String?, rows: [QaSheetView.Row]) {
         closeSheet(animated: false)
         install()
         guard let container else { return }
         // The keyboard is drawn above every window, so an open one hides the whole sheet.
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        let sheet = TFQaSheetView(title: title, subtitle: subtitle, link: link, rows: rows) { [weak self] in
+        let sheet = QaSheetView(title: title, subtitle: subtitle, link: link, rows: rows) { [weak self] in
             self?.closeSheet(animated: true)
         }
         sheet.frame = container.bounds
@@ -273,7 +273,7 @@ public final class TFQaMenu: NSObject {
     private func returnKeyToHost() {
         window?.acceptsKey = false
         let host = hostKeyWindow ?? window?.windowScene?.windows.first {
-            !($0 is TFQaOverlayWindow) && !$0.isHidden && $0.windowLevel == .normal
+            !($0 is QaOverlayWindow) && !$0.isHidden && $0.windowLevel == .normal
         }
         host?.makeKey()
         dialogUp = false
@@ -362,7 +362,7 @@ public final class TFQaMenu: NSObject {
         // One runloop turn so the sheet is gone before the capture. (The overlay window is
         // excluded from the image anyway; this is belt and braces.)
         DispatchQueue.main.async { [weak self] in
-            TFQaScreenshot.capture(maskedViews: bridge.qaMaskedViews) { result in
+            QaScreenshot.capture(rules: bridge.qaMaskRules) { result in
                 DispatchQueue.main.async {
                     guard let self else { return }
                     guard let result else {
@@ -410,12 +410,12 @@ public final class TFQaMenu: NSObject {
         guard let container else { return }
         transients += 1
 
-        let label = TFQaPaddedLabel()
+        let label = QaPaddedLabel()
         label.text = message
         label.numberOfLines = 0
         label.font = .systemFont(ofSize: 14, weight: .medium)
-        label.textColor = TFQaMenuStyle.onSurface
-        label.backgroundColor = TFQaMenuStyle.surface
+        label.textColor = QaMenuStyle.onSurface
+        label.backgroundColor = QaMenuStyle.surface
         label.layer.cornerRadius = 12
         label.layer.masksToBounds = true
         label.textAlignment = .center
@@ -448,7 +448,7 @@ public final class TFQaMenu: NSObject {
 
     // ---------------------------------------------------------------- recording notice
 
-    private static var noticeWindow: TFQaOverlayWindow?
+    private static var noticeWindow: QaOverlayWindow?
 
     /// Shows the notice before an automatic recording, in its own overlay window (there may be
     /// no QA menu at all — a driver on a production build never has one). Only an explicit OK
@@ -458,10 +458,10 @@ public final class TFQaMenu: NSObject {
             if noticeWindow == nil { answer(false) }
             return
         }
-        let window = TFQaOverlayWindow(windowScene: scene)
+        let window = QaOverlayWindow(windowScene: scene)
         window.backgroundColor = .clear
         window.windowLevel = .alert + 2
-        window.rootViewController = TFQaOverlayViewController()
+        window.rootViewController = QaOverlayViewController()
         window.isHidden = false
         noticeWindow = window
 
@@ -480,7 +480,7 @@ public final class TFQaMenu: NSObject {
 // MARK: - The sheet
 
 /// A dark bottom sheet with 48 pt rows over a scrim that dismisses it.
-final class TFQaSheetView: UIView {
+final class QaSheetView: UIView {
 
     struct Row {
         let title: String
@@ -497,7 +497,7 @@ final class TFQaSheetView: UIView {
 
     init(title: String, subtitle: String, link: String?, rows: [Row], onClose: @escaping () -> Void) {
         self.onClose = onClose
-        subtitleLabel = Self.label(subtitle, size: 13, weight: .regular, color: TFQaMenuStyle.onSurfaceMuted)
+        subtitleLabel = Self.label(subtitle, size: 13, weight: .regular, color: QaMenuStyle.onSurfaceMuted)
         super.init(frame: .zero)
 
         scrim.backgroundColor = UIColor.black.withAlphaComponent(0.45)
@@ -507,7 +507,7 @@ final class TFQaSheetView: UIView {
         scrim.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         addSubview(scrim)
 
-        panel.backgroundColor = TFQaMenuStyle.sheetSurface
+        panel.backgroundColor = QaMenuStyle.sheetSurface
         panel.layer.cornerRadius = 16
         panel.layer.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
         panel.accessibilityViewIsModal = true
@@ -520,12 +520,12 @@ final class TFQaSheetView: UIView {
         stack.translatesAutoresizingMaskIntoConstraints = false
         panel.addSubview(stack)
 
-        let heading = Self.label(title, size: 17, weight: .semibold, color: TFQaMenuStyle.onSurface)
+        let heading = Self.label(title, size: 17, weight: .semibold, color: QaMenuStyle.onSurface)
         heading.accessibilityTraits = .header
         stack.addArrangedSubview(heading)
         stack.addArrangedSubview(subtitleLabel)
         if let link {
-            let linkLabel = Self.label(link, size: 14, weight: .regular, color: TFQaMenuStyle.recordAccent)
+            let linkLabel = Self.label(link, size: 14, weight: .regular, color: QaMenuStyle.recordAccent)
             linkLabel.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
             linkLabel.accessibilityLabel = "Session link, \(link)"
             stack.addArrangedSubview(linkLabel)
@@ -594,13 +594,13 @@ final class TFQaSheetView: UIView {
     private func button(for row: Row) -> UIButton {
         let button = UIButton(type: .system)
         button.setTitle(row.title, for: .normal)
-        button.setTitleColor(row.destructive ? TFQaMenuStyle.recordAccent : TFQaMenuStyle.onSurface, for: .normal)
+        button.setTitleColor(row.destructive ? QaMenuStyle.recordAccent : QaMenuStyle.onSurface, for: .normal)
         button.titleLabel?.font = .systemFont(ofSize: 17, weight: .regular)
         button.titleLabel?.adjustsFontForContentSizeCategory = true
         button.contentHorizontalAlignment = .leading
         button.contentEdgeInsets = UIEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
         button.accessibilityHint = row.hint
-        button.heightAnchor.constraint(greaterThanOrEqualToConstant: TFQaMenuStyle.sheetRowHeight).isActive = true
+        button.heightAnchor.constraint(greaterThanOrEqualToConstant: QaMenuStyle.sheetRowHeight).isActive = true
         button.addAction(UIAction { [weak self] _ in
             self?.onClose()
             row.action()
@@ -609,7 +609,7 @@ final class TFQaSheetView: UIView {
     }
 
     private static func label(_ text: String, size: CGFloat, weight: UIFont.Weight, color: UIColor) -> UILabel {
-        let label = TFQaPaddedLabel()
+        let label = QaPaddedLabel()
         label.text = text
         label.numberOfLines = 0
         label.font = .systemFont(ofSize: size, weight: weight)
@@ -619,7 +619,7 @@ final class TFQaSheetView: UIView {
 }
 
 /// A label with insets, so text does not sit jammed against its container.
-final class TFQaPaddedLabel: UILabel {
+final class QaPaddedLabel: UILabel {
     private let insets = UIEdgeInsets(top: 6, left: 14, bottom: 6, right: 14)
 
     override func drawText(in rect: CGRect) {

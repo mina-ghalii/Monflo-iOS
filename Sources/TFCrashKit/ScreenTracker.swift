@@ -17,15 +17,15 @@ import UIKit
 ///
 /// # Why swizzling is acceptable here but not for `sendEvent`
 ///
-/// `TFTouchObserver` deliberately avoids swizzling `UIApplication.sendEvent`: that method is
+/// `TouchObserver` deliberately avoids swizzling `UIApplication.sendEvent`: that method is
 /// heavily contended (Firebase, analytics, A/B frameworks all reach for it) and conflicts there
 /// are intermittent and awful. `viewDidAppear` is a different proposition — per-class, uncontended
 /// in this app, and the standard mechanism every analytics SDK already uses. The exchange is
 /// installed once and always calls through to the original.
-public enum TFScreenTracker {
+public enum ScreenTracker {
 
     private nonisolated(unsafe) static var isInstalled = false
-    private nonisolated(unsafe) static weak var core: TFCrashCore?
+    private nonisolated(unsafe) static weak var core: CrashCore?
 
     /// Names that should never be reported as screens.
     ///
@@ -40,10 +40,10 @@ public enum TFScreenTracker {
     /// The SDK's own controllers. The QA menu's overlay appears in a window of its own over the
     /// app; reporting it would put a fake screen between two real ones in breadcrumbs, screen
     /// keys and product analytics paths. Exact names, not a `TF` prefix: host apps use it too.
-    private static let ignoredClassNames: Set<String> = ["TFQaOverlayViewController"]
+    private static let ignoredClassNames: Set<String> = ["QaOverlayViewController"]
 
     /// Installs the hook. Idempotent, and safe to call before the core is started.
-    public static func start(core: TFCrashCore) {
+    public static func start(core: CrashCore) {
         self.core = core
         guard !isInstalled else { return }
         isInstalled = true
@@ -55,7 +55,7 @@ public enum TFScreenTracker {
             UIViewController.self,
             #selector(UIViewController.tf_crash_viewDidAppear(_:))
         ) else {
-            TFKitLog.write("Monflo [TFCrash] ERROR could not install screen tracking; the redaction screen denylist will not match")
+            KitLog.write("Monflo [TFCrash] ERROR could not install screen tracking; the redaction screen denylist will not match")
             isInstalled = false
             return
         }
@@ -95,7 +95,7 @@ public enum TFScreenTracker {
     /// A keyboard or text-effects window, or the SDK's QA overlay.
     static func isOverlayWindow(_ window: UIWindow?) -> Bool {
         guard let window else { return false }
-        return window is TFQaOverlayWindow || TFUsageTapInfo.isKeyboardWindow(window)
+        return window is QaOverlayWindow || UsageTapInfo.isKeyboardWindow(window)
     }
 
     /// Whether [controller] is, or directly contains, a Flutter view controller.
@@ -115,6 +115,12 @@ public enum TFScreenTracker {
             || controller.children.contains { isFlutter(type(of: $0)) }
     }
 
+    /// Whether SwiftUI declares the class itself, like the controllers behind `NavigationView` and
+    /// `TabView`. Their names say nothing about the app; its own subclasses keep theirs.
+    static func isSwiftUIsOwn(_ type: AnyClass) -> Bool {
+        String(reflecting: type).hasPrefix("SwiftUI")
+    }
+
     /// Called from the swizzled implementation.
     static func report(_ controller: UIViewController) {
         guard let core, core.isStarted else { return }
@@ -123,7 +129,7 @@ public enum TFScreenTracker {
         guard !isOverlayWindow(controller.viewIfLoaded?.window) else { return }
 
         let flutterHost = isFlutterHost(controller)
-        let fallback = resolveScreenName(
+        let fallback = isSwiftUIsOwn(type(of: controller)) ? nil : resolveScreenName(
             className: String(describing: type(of: controller)),
             isFlutterHost: flutterHost,
             flutterRoute: flutterRoute
@@ -143,7 +149,7 @@ public enum TFScreenTracker {
 
     // MARK: - Explicit names (`View.monfloScreen`)
 
-    private nonisolated(unsafe) static var explicit = TFScreenNameStack()
+    private nonisolated(unsafe) static var explicit = ScreenNameStack()
     private static let explicitLock = NSLock()
 
     /// Pushes a SwiftUI screen name; returns the token to pop it with. Blank names push nothing.
@@ -189,7 +195,7 @@ public enum TFScreenTracker {
     }
 
     static func resetExplicitForTesting() {
-        explicitLock.tfLocked { explicit = TFScreenNameStack() }
+        explicitLock.tfLocked { explicit = ScreenNameStack() }
     }
 }
 
@@ -198,7 +204,7 @@ private extension UIViewController {
     /// runs UIKit's, not ours. It looks like recursion and is not.
     @objc func tf_crash_viewDidAppear(_ animated: Bool) {
         tf_crash_viewDidAppear(animated)
-        TFScreenTracker.report(self)
+        ScreenTracker.report(self)
     }
 }
 

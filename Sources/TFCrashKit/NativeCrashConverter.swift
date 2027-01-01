@@ -5,7 +5,7 @@ import Foundation
 /// Runs on the **next** launch, before the Kotlin core starts, where allocation is free again.
 /// Having this be a separate, ordinary-Swift step is what allows the handler itself to stay
 /// allocation-free.
-public enum TFNativeCrashConverter {
+public enum NativeCrashConverter {
 
     private static let signalNames: [Int32: String] = [
         SIGABRT: "SIGABRT", SIGBUS: "SIGBUS", SIGFPE: "SIGFPE", SIGILL: "SIGILL",
@@ -14,7 +14,7 @@ public enum TFNativeCrashConverter {
 
     /// Scans every persisted session for a native record and rewrites it as `crash.json`.
     ///
-    /// - Parameter rootDirectory: the SDK's private directory, i.e. the Kotlin `TFFileStore` base.
+    /// - Parameter rootDirectory: the SDK's private directory, i.e. the Kotlin `FileStore` base.
     /// - Returns: how many records were converted.
     @discardableResult
     public static func convertPending(rootDirectory: String) -> Int {
@@ -74,12 +74,12 @@ public enum TFNativeCrashConverter {
         return converted
     }
 
-    private static func loadImages(_ path: String) -> [TFKitBinaryImage] {
+    private static func loadImages(_ path: String) -> [KitBinaryImage] {
         (try? Data(contentsOf: URL(fileURLWithPath: path)))
-            .flatMap { try? JSONDecoder().decode([TFKitBinaryImage].self, from: $0) } ?? []
+            .flatMap { try? JSONDecoder().decode([KitBinaryImage].self, from: $0) } ?? []
     }
 
-    private static func payload(for images: [TFKitBinaryImage]) -> [[String: Any]] {
+    private static func payload(for images: [KitBinaryImage]) -> [[String: Any]] {
         images.map { image in
             var dict: [String: Any] = ["name": image.name, "base": image.base, "size": image.size]
             if let uuid = image.uuid { dict["uuid"] = uuid }
@@ -98,7 +98,7 @@ public enum TFNativeCrashConverter {
         var message = ""
     }
 
-    /// Parses the line format emitted by `TFSignalHandler`. Tolerant by design: a record
+    /// Parses the line format emitted by `SignalHandler`. Tolerant by design: a record
     /// truncated by the kill is still worth reporting, so parsing stops rather than fails.
     static func parse(_ raw: String) -> Record? {
         var record = Record()
@@ -143,7 +143,7 @@ public enum TFNativeCrashConverter {
     private static func encode(
         record: Record,
         sessionId: String,
-        images: [TFKitBinaryImage]
+        images: [KitBinaryImage]
     ) -> Data? {
         let signalName = signalNames[record.signal] ?? "SIG\(record.signal)"
 
@@ -175,14 +175,14 @@ public enum TFNativeCrashConverter {
 }
 
 /// One parsed line of a call stack.
-public struct TFKitStackFrame {
+public struct KitStackFrame {
     public let symbol: String?
     public let module: String
     public let address: String
     public let isApp: Bool
 }
 
-extension TFNativeCrashConverter {
+extension NativeCrashConverter {
 
     /// Converts an `NSException` record into the shared crash JSON.
     ///
@@ -195,7 +195,7 @@ extension TFNativeCrashConverter {
     /// a dSYM adds the file and line, and the names of an App Store build, which the runtime
     /// cannot see because they are stripped from it.
     static func encodeException(
-        path: String, sessionId: String, images: [TFKitBinaryImage] = [], appModules: Set<String> = Self.appModules()
+        path: String, sessionId: String, images: [KitBinaryImage] = [], appModules: Set<String> = Self.appModules()
     ) -> Data? {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
               let record = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -276,16 +276,16 @@ extension TFNativeCrashConverter {
     /// The frames of a `Thread.callStackSymbols` text, and only the images they are in: the whole
     /// table is several hundred entries, too much to send with every handled error.
     public static func parseCallStack(
-        _ stack: String, images: [TFKitBinaryImage] = TFBinaryImages.loaded, appModules: Set<String> = Self.appModules()
-    ) -> (frames: [TFKitStackFrame], images: [TFKitBinaryImage]) {
-        var used: [String: TFKitBinaryImage] = [:]
-        let frames = stack.split(separator: "\n").compactMap { line -> TFKitStackFrame? in
+        _ stack: String, images: [KitBinaryImage] = BinaryImages.loaded, appModules: Set<String> = Self.appModules()
+    ) -> (frames: [KitStackFrame], images: [KitBinaryImage]) {
+        var used: [String: KitBinaryImage] = [:]
+        let frames = stack.split(separator: "\n").compactMap { line -> KitStackFrame? in
             guard let parsed = parseSymbolLine(String(line)) else { return nil }
             if let address = UInt64(parsed.address.dropFirst(2), radix: 16),
                let image = images.first(where: { $0.contains(address) }) {
                 used[image.base] = image
             }
-            return TFKitStackFrame(
+            return KitStackFrame(
                 symbol: parsed.symbol, module: parsed.module, address: parsed.address,
                 isApp: appModules.contains(parsed.module)
             )

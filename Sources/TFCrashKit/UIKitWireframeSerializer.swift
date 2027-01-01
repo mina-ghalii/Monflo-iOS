@@ -14,28 +14,28 @@ import WebKit
 /// with their frames, colours and corner radii. SwiftUI text is always recorded as masked bars:
 /// its words exist only as pixels. Views backed by `CAMetalLayer` or `AVPlayerLayer` are
 /// classified `.opaque`, which is honest — we genuinely cannot see them.
-public enum TFUIKitWireframeSerializer {
+public enum UIKitWireframeSerializer {
 
     private static let maxDepth = 40
     private static let maxNodes = 1500
     private static let maxTextLength = 128
 
     public struct Result {
-        public let root: TFNode
+        public let root: Node
         public let nodeCount: Int
         public let truncated: Bool
     }
 
     /// - Returns: nil when nothing may be captured from this view.
-    public static func serialize(view: UIView, rules: TFRedactionRules) -> Result? {
+    public static func serialize(view: UIView, rules: RedactionRules) -> Result? {
         var state = WalkState(rules: rules, origin: view.bounds.origin,
-                              marked: TFSwiftUIMasking.rects(in: view.window ?? (view as? UIWindow)))
+                              marked: SwiftUIMasking.rects(in: view.window ?? (view as? UIWindow)))
         guard let root = walk(view, &state, depth: 0) else { return nil }
         return Result(root: root, nodeCount: state.nodeCount, truncated: state.truncated)
     }
 
     private struct WalkState {
-        let rules: TFRedactionRules
+        let rules: RedactionRules
         let origin: CGPoint
         /// `View.monfloMasked()` regions, window coordinates: SwiftUI layers inside are dropped.
         let marked: [CGRect]
@@ -43,7 +43,7 @@ public enum TFUIKitWireframeSerializer {
         var truncated = false
     }
 
-    private static func walk(_ view: UIView, _ state: inout WalkState, depth: Int) -> TFNode? {
+    private static func walk(_ view: UIView, _ state: inout WalkState, depth: Int) -> Node? {
         guard isVisible(view) else { return nil }
         guard depth <= maxDepth, state.nodeCount < maxNodes else {
             state.truncated = true
@@ -57,7 +57,7 @@ public enum TFUIKitWireframeSerializer {
         let content = contentOf(view, type: type, rules: state.rules, label: label)
 
         // A masked node is a wall. Descending into it could only surface what the mask hides.
-        var children: [TFNode] = []
+        var children: [Node] = []
         if !content.masked, !(view is WKWebView), let window = view.window {
             // Drawn first: the view's UIKit subviews (text fields, scroll views) sit above it.
             children = swiftUINodes(of: view, in: window, &state)
@@ -72,7 +72,7 @@ public enum TFUIKitWireframeSerializer {
             }
         }
 
-        return TFNode(
+        return Node(
             t: type,
             x: Float(frame.origin.x),
             y: Float(frame.origin.y),
@@ -80,7 +80,7 @@ public enum TFUIKitWireframeSerializer {
             h: Float(frame.size.height),
             bg: view.backgroundColor.flatMap(hexString),
             fg: content.foregroundColor,
-            r: Float(view.layer.cornerRadius),
+            r: cornerRadius(of: view.layer, in: frame),
             o: Float(view.alpha),
             m: content.masked,
             s: content.text,
@@ -109,8 +109,8 @@ public enum TFUIKitWireframeSerializer {
     ///
     /// Layers that back a `UIView` are skipped: the view walk reaches those views (a SwiftUI
     /// `TextField` is a real `UITextField`, a `ScrollView` a real `UIScrollView`).
-    private static func swiftUINodes(of view: UIView, in window: UIView, _ state: inout WalkState) -> [TFNode] {
-        var nodes: [TFNode] = []
+    private static func swiftUINodes(of view: UIView, in window: UIView, _ state: inout WalkState) -> [Node] {
+        var nodes: [Node] = []
 
         func visit(_ layer: CALayer, depth: Int) {
             for sublayer in layer.sublayers ?? [] {
@@ -131,7 +131,7 @@ public enum TFUIKitWireframeSerializer {
         return nodes
     }
 
-    private static func node(for layer: CALayer, in window: UIView, _ state: inout WalkState) -> TFNode? {
+    private static func node(for layer: CALayer, in window: UIView, _ state: inout WalkState) -> Node? {
         let frame = layer.convert(layer.bounds, to: window.layer)
         guard frame.width > 0, frame.height > 0 else { return nil }
         // Mostly inside a marked region: not recorded at all, not even its frame (a signature's
@@ -141,7 +141,7 @@ public enum TFUIKitWireframeSerializer {
         let className = String(describing: type(of: layer))
         let fill = layer.backgroundColor ?? (layer as? CAShapeLayer)?.fillColor
         let background = fill.map { UIColor(cgColor: $0) }.flatMap(hexString)
-        let type: TFNodeType
+        let type: NodeType
         var textSize: Float?
         var textLength: Int?
         if className.contains("Image") {
@@ -161,19 +161,25 @@ public enum TFUIKitWireframeSerializer {
         }
         state.nodeCount += 1
 
-        return TFNode(
+        return Node(
             t: type,
             x: Float(frame.origin.x),
             y: Float(frame.origin.y),
             w: Float(frame.size.width),
             h: Float(frame.size.height),
             bg: type == .container ? background : nil,
-            r: Float(layer.cornerRadius),
+            r: cornerRadius(of: layer, in: frame),
             o: layer.opacity,
             m: type == .text || (type == .image && !state.rules.allowsImageContent()),
             n: textLength,
             ts: textSize
         )
+    }
+
+    /// A capsule (iOS 26's tab bar, for one) answers "not a number", which JSON can't hold.
+    static func cornerRadius(of layer: CALayer, in frame: CGRect) -> Float {
+        let radius = layer.cornerRadius
+        return Float(radius.isFinite ? radius : min(frame.width, frame.height) / 2)
     }
 
     private struct Content {
@@ -186,8 +192,8 @@ public enum TFUIKitWireframeSerializer {
 
     private static func contentOf(
         _ view: UIView,
-        type: TFNodeType,
-        rules: TFRedactionRules,
+        type: NodeType,
+        rules: RedactionRules,
         label: String?
     ) -> Content {
         switch type {
@@ -256,9 +262,9 @@ public enum TFUIKitWireframeSerializer {
         }
     }
 
-    private static func classify(_ view: UIView) -> TFNodeType {
+    private static func classify(_ view: UIView) -> NodeType {
         if view is WKWebView { return .web }
-        if view is TFMonfloMaskView { return .opaque }
+        if view is MonfloMaskView { return .opaque }
         if view is UITextField || view is UITextView { return .input }
         if view is UIButton { return .button }
         if view is UISwitch { return .switch }
@@ -322,11 +328,13 @@ public enum TFUIKitWireframeSerializer {
     /// - **A tree past the limits** is masked where the walk stopped.
     static func pixelMaskRects(
         in window: UIView,
-        rules: TFQaPixelMaskRules,
+        rules: QaPixelMaskRules,
         maxDepth: Int = maxMaskDepth,
         maxNodes: Int = maxMaskNodes
-    ) -> (masks: [CGRect], flutterSurfaces: [CGRect], movingFlutterSurfaces: [CGRect]) {
+    ) -> (masks: [CGRect], soft: [CGRect], flutterSurfaces: [CGRect], movingFlutterSurfaces: [CGRect]) {
         var masks: [CGRect] = []
+        var soft: [(rect: CGRect, host: UIView?, solid: Bool)] = []
+        var shownAreas: [(rect: CGRect, host: UIView?)] = []
         var flutter: [CGRect] = []
         var movingFlutter: [CGRect] = []
         var visited = 0
@@ -336,7 +344,11 @@ public enum TFUIKitWireframeSerializer {
             if rect.width > 0, rect.height > 0 { masks.append(rect) }
         }
 
-        func visit(_ view: UIView, depth: Int) {
+        func soften(_ rect: CGRect, _ host: UIView?, solid: Bool = false) {
+            if rect.width > 0, rect.height > 0 { soft.append((rect, host, solid)) }
+        }
+
+        func visit(_ view: UIView, depth: Int, inShown: Bool, host: UIView?) {
             guard isDrawn(view) else { return }
             visited += 1
             guard visited <= maxNodes else {
@@ -358,7 +370,11 @@ public enum TFUIKitWireframeSerializer {
                 return
             }
 
-            if view is TFMonfloMaskView {
+            if view is MonfloShowView {
+                shownAreas.append((view.convert(view.bounds, to: window), host))
+                return
+            }
+            if view is MonfloMaskView || MonfloMask.isMasked(view) {
                 mask(view)
                 return
             }
@@ -376,15 +392,37 @@ public enum TFUIKitWireframeSerializer {
                 mask(view)
                 return
             }
+            let shown = inShown || MonfloMask.isUnmasked(view)
+            let host = className.contains("HostingView") ? view : host
+            if !shown, rules.hidesContent {
+                switch SoftMask.of(view, rules: rules) {
+                case .solid:
+                    mask(view)
+                    return
+                case .whole:
+                    soften(coveringRect(of: view, in: window), host)
+                case .nothing:
+                    break
+                }
+                for layer in SoftMask.ownLayers(of: view, rules: rules) {
+                    soften(coveringRect(of: layer, in: window), host, solid: SoftMask.isTallText(layer))
+                }
+            }
             guard depth < maxDepth else {
                 if !view.subviews.isEmpty { mask(view) }
                 return
             }
-            for subview in view.subviews { visit(subview, depth: depth + 1) }
+            for subview in view.subviews { visit(subview, depth: depth + 1, inShown: shown, host: host) }
         }
 
-        visit(window, depth: 0)
-        return (masks, flutter, movingFlutter)
+        visit(window, depth: 0, inShown: false, host: nil)
+        // SwiftUI has no view of its own to mark: what is drawn inside a `monfloUnmasked()` area
+        // of the same SwiftUI screen is shown.
+        let hidden = soft.filter { item in
+            !shownAreas.contains { $0.host === item.host && $0.rect.insetBy(dx: -1, dy: -1).contains(item.rect) }
+        }
+        masks += hidden.filter(\.solid).map(\.rect)
+        return (masks, hidden.filter { !$0.solid }.map(\.rect), flutter, movingFlutter)
     }
 
     /// Where `view` is, was a moment ago and is going, as one rectangle in `window`.
@@ -393,6 +431,12 @@ public enum TFUIKitWireframeSerializer {
         guard let shown = view.layer.presentation(), let root = window.layer.presentation() else {
             return settled
         }
+        return coveringRect(settled: settled, shown: shown.convert(shown.bounds, to: root))
+    }
+
+    static func coveringRect(of layer: CALayer, in window: UIView) -> CGRect {
+        let settled = layer.convert(layer.bounds, to: window.layer)
+        guard let shown = layer.presentation(), let root = window.layer.presentation() else { return settled }
         return coveringRect(settled: settled, shown: shown.convert(shown.bounds, to: root))
     }
 

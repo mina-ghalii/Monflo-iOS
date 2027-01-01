@@ -6,13 +6,13 @@ import UIKit
 
 /// The performance half of the shared core, as this package needs it.
 ///
-/// Separate from `TFCrashCore` for the same reason `TFQaBridge` is: a host can adopt TFCrashKit
+/// Separate from `CrashCore` for the same reason `QaBridge` is: a host can adopt TFCrashKit
 /// without it, and the bootstrap treats a missing bridge as "no performance monitoring". The
-/// Kotlin-backed `TFKotlinCoreBridge` conforms, so `TFCrashBootstrap` finds it on its own.
+/// Kotlin-backed `KotlinCoreBridge` conforms, so `CrashBootstrap` finds it on its own.
 ///
 /// Every method here only hands numbers to the shared aggregator. The rules — sampling, key caps,
-/// path templating, denied hosts, windows — all live in the shared `TFPerformance`.
-public protocol TFPerfBridge: AnyObject {
+/// path templating, denied hosts, windows — all live in the shared `Performance`.
+public protocol PerfBridge: AnyObject {
     /// `pending`, `active` or `off`.
     var perfState: String { get }
     /// Whether anything should be measured right now (pending or active).
@@ -38,12 +38,12 @@ public protocol TFPerfBridge: AnyObject {
     func perfNoteRequest(method: String, url: String)
 }
 
-extension TFPerfBridge {
+extension PerfBridge {
     /// Bridges built before endpoint session counts simply don't count them.
     public func perfNoteRequest(method: String, url: String) {}
 }
 
-/// App starts, screen TTID, frames and hangs on iOS. Network timing is `TFPerfNetworkTracker`.
+/// App starts, screen TTID, frames and hangs on iOS. Network timing is `PerfNetworkTracker`.
 ///
 /// # What is measured, from → to
 ///
@@ -53,7 +53,7 @@ extension TFPerfBridge {
 /// - **Warm start:** `willEnterForeground` → the first frame after the next `didBecomeActive`.
 /// - **Screen TTID:** `viewDidLoad` → the first frame after the controller's first
 ///   `viewWillAppear`. UIKit containers and Flutter hosts are skipped (Flutter times its own
-///   routes); names come from `TFScreenTracker`'s rules, so they match the breadcrumbs. A SwiftUI
+///   routes); names come from `ScreenTracker`'s rules, so they match the breadcrumbs. A SwiftUI
 ///   screen is timed by `monfloScreen(_:)` instead, from its first `body` to its first frame:
 ///   SwiftUI's own hosting controllers (`NavigationStackHostingController<AnyView>`) name nothing.
 /// - **First frame:** the `targetTimestamp` of the first `CADisplayLink` callback after the
@@ -61,25 +61,25 @@ extension TFPerfBridge {
 /// - **Frames:** the same display link. A callback more than 1.5 × the frame budget after the
 ///   previous one means at least one vsync was missed (the frame took more than one budget):
 ///   slow. More than 700 ms: frozen (and slow).
-/// - **Hangs:** `TFPerfHangWatchdog`.
+/// - **Hangs:** `PerfHangWatchdog`.
 ///
 /// # Cost
 ///
 /// The display-link callback does a subtraction, two comparisons and three increments, and runs
 /// only while the app is active and the session is collecting. Counts are handed to the shared
 /// core every ~2 s from a background queue.
-public final class TFPerfMonitor: NSObject {
+public final class PerfMonitor: NSObject {
 
-    public static let shared = TFPerfMonitor()
+    public static let shared = PerfMonitor()
 
-    nonisolated(unsafe) static weak var bridge: TFPerfBridge?
+    nonisolated(unsafe) static weak var bridge: PerfBridge?
 
     private static let frozenSeconds: CFTimeInterval = 0.7
     private static let flushEverySeconds: CFTimeInterval = 2
     private static let maxStartupSeconds: TimeInterval = 60
 
     private let workQueue = DispatchQueue(label: "io.github.minaghalii.tfcrash.perf", qos: .utility)
-    private let watchdog = TFPerfHangWatchdog()
+    private let watchdog = PerfHangWatchdog()
 
     // Main-thread state.
     private var started = false
@@ -97,14 +97,14 @@ public final class TFPerfMonitor: NSObject {
     private var firstActivationSeen = false
 
     /// Starts measuring. Main thread; call at launch, before the app becomes active. Idempotent.
-    public func start(bridge: TFPerfBridge, measureNetwork: Bool = true) {
+    public func start(bridge: PerfBridge, measureNetwork: Bool = true) {
         dispatchPrecondition(condition: .onQueue(.main))
         Self.bridge = bridge
         guard !started else { return }
         started = true
         collecting = bridge.perfIsCollecting
 
-        processStart = TFProcessInfo.startDate()
+        processStart = MonfloProcessInfo.startDate()
         let prewarmed = ProcessInfo.processInfo.environment["ActivePrewarm"] == "1"
         // Inside a SwiftUI `App.init` the application says "active" before it has launched at all.
         // With no scene connected yet, this is a launch in progress.
@@ -117,9 +117,9 @@ public final class TFPerfMonitor: NSObject {
         Self.coldStartEligible = coldStartPending
 
         installScreenHooks()
-        if measureNetwork { TFPerfNetworkTracker.install() }
+        if measureNetwork { PerfNetworkTracker.install() }
 
-        let link = CADisplayLink(target: TFWeakTarget(self), selector: #selector(TFWeakTarget.tick(_:)))
+        let link = CADisplayLink(target: WeakTarget(self), selector: #selector(WeakTarget.tick(_:)))
         link.isPaused = true
         link.add(to: .main, forMode: .common)
         displayLink = link
@@ -156,7 +156,7 @@ public final class TFPerfMonitor: NSObject {
     /// Milliseconds since process start, for the Flutter plugin's first-frame fallback; nil when
     /// the launch is not a measurable cold start.
     public static func millisecondsSinceProcessStart() -> Int64? {
-        guard coldStartEligible, let start = TFProcessInfo.startDate() else { return nil }
+        guard coldStartEligible, let start = MonfloProcessInfo.startDate() else { return nil }
         return Int64(Date().timeIntervalSince(start) * 1000)
     }
 
@@ -284,12 +284,12 @@ public final class TFPerfMonitor: NSObject {
 
     /// The name TTID is filed under, or nil for a controller that is not a screen of its own.
     static func ttidScreenName(for controller: UIViewController) -> String? {
-        if TFScreenTracker.isFlutterHost(controller) { return nil }
+        if ScreenTracker.isFlutterHost(controller) { return nil }
         // A generic SwiftUI host is the same class for every screen. An app's own subclass is a name.
-        if TFScreenTracker.isSwiftUIHost(controller), String(describing: type(of: controller)).contains("<") {
+        if ScreenTracker.isSwiftUIHost(controller), String(describing: type(of: controller)).contains("<") {
             return nil
         }
-        return TFScreenTracker.resolveScreenName(
+        return ScreenTracker.resolveScreenName(
             className: String(describing: type(of: controller)),
             isFlutterHost: false,
             flutterRoute: nil
@@ -336,19 +336,19 @@ extension UIViewController {
     /// After the exchange this selector holds UIKit's implementation; this is not recursion.
     @objc func tf_perf_viewDidLoad() {
         tf_perf_viewDidLoad()
-        TFPerfMonitor.controllerDidLoad(self)
+        PerfMonitor.controllerDidLoad(self)
     }
 
     @objc func tf_perf_viewWillAppear(_ animated: Bool) {
         tf_perf_viewWillAppear(animated)
-        TFPerfMonitor.controllerWillAppear(self)
+        PerfMonitor.controllerWillAppear(self)
     }
 }
 
 /// `CADisplayLink` retains its target; this breaks the cycle.
-private final class TFWeakTarget: NSObject {
-    weak var monitor: TFPerfMonitor?
-    init(_ monitor: TFPerfMonitor) { self.monitor = monitor }
+private final class WeakTarget: NSObject {
+    weak var monitor: PerfMonitor?
+    init(_ monitor: PerfMonitor) { self.monitor = monitor }
     @objc func tick(_ link: CADisplayLink) {
         guard let monitor else { link.invalidate(); return }
         monitor.tick(link)
@@ -357,7 +357,7 @@ private final class TFWeakTarget: NSObject {
 
 // MARK: - Process information
 
-enum TFProcessInfo {
+enum MonfloProcessInfo {
     /// When this process started, from the kernel. Wall clock.
     static func startDate() -> Date? {
         guard let info = kinfo() else { return nil }
@@ -392,7 +392,7 @@ enum TFProcessInfo {
 /// just after the last ping is under-reported by at most that interval. The main-thread
 /// cost is one timestamp read and a semaphore signal. Feeds the `hang` histogram only — never a
 /// crash event, so it cannot duplicate MetricKit's hang or the watchdog-termination path.
-final class TFPerfHangWatchdog {
+final class PerfHangWatchdog {
     private static let thresholdSeconds: CFTimeInterval = 0.25
     private static let intervalSeconds: TimeInterval = 0.05
 
@@ -424,7 +424,7 @@ final class TFPerfHangWatchdog {
             while !foreground { condition.wait() }
             condition.unlock()
 
-            guard let bridge = TFPerfMonitor.bridge, bridge.perfIsCollecting else {
+            guard let bridge = PerfMonitor.bridge, bridge.perfIsCollecting else {
                 Thread.sleep(forTimeInterval: 5)
                 continue
             }
@@ -439,7 +439,7 @@ final class TFPerfHangWatchdog {
             done.wait()
 
             let delay = answer.at - posted
-            if delay >= Self.thresholdSeconds && !TFProcessInfo.isDebuggerAttached() {
+            if delay >= Self.thresholdSeconds && !MonfloProcessInfo.isDebuggerAttached() {
                 bridge.perfRecordHang(durationMs: Int64(delay * 1000))
             }
             Thread.sleep(forTimeInterval: Self.intervalSeconds)

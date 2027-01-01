@@ -4,7 +4,7 @@ import UIKit
 /// The shake gesture on iOS, and the "Report a problem" dialog it opens.
 ///
 /// A shake is the SDK's only way in; nothing floats over the host's UI. On a device where QA mode
-/// is available it opens the QA menu (`TFQaMenu`: record a session, or report a problem). For
+/// is available it opens the QA menu (`QaMenu`: record a session, or report a problem). For
 /// everyone else it opens the report dialog: describe the problem, Send.
 ///
 /// Uses the system's own shake gesture (`motionEnded(.motionShake)`), not the accelerometer, so
@@ -17,13 +17,13 @@ import UIKit
 /// with no server config at all — a shake is ignored. The report window is frozen *before* the
 /// dialog appears (`qaBeginUserReport`), so the time spent typing is not what gets sent.
 @MainActor
-public final class TFShakeReporter {
+public final class ShakeReporter {
 
-    public static let shared = TFShakeReporter()
+    public static let shared = ShakeReporter()
 
-    private weak var bridge: TFQaBridge?
-    private weak var menu: TFQaMenu?
-    private var window: TFQaOverlayWindow?
+    private weak var bridge: QaBridge?
+    private weak var menu: QaMenu?
+    private var window: QaOverlayWindow?
     private weak var hostKeyWindow: UIWindow?
     private static var swizzled = false
 
@@ -34,13 +34,13 @@ public final class TFShakeReporter {
 
     private init() {}
 
-    /// Called by `TFCrashBootstrap.start`. Main thread.
-    func install(bridge: TFQaBridge, listen: Bool) {
+    /// Called by `CrashBootstrap.start`. Main thread.
+    func install(bridge: QaBridge, listen: Bool) {
         self.bridge = bridge
         if listen { Self.swizzleOnce() }
     }
 
-    func install(menu: TFQaMenu) {
+    func install(menu: QaMenu) {
         self.menu = menu
     }
 
@@ -57,7 +57,7 @@ public final class TFShakeReporter {
     /// Does nothing while reports are off. Main thread.
     public func showReportDialog() {
         guard window == nil, let bridge, bridge.qaUserReportsEnabled,
-              let scene = TFQaMenu.activeScene(),
+              let scene = QaMenu.activeScene(),
               let draftId = bridge.qaBeginUserReport()
         else { return }
         present(draftId: draftId, bridge: bridge, scene: scene)
@@ -70,17 +70,17 @@ public final class TFShakeReporter {
 
     // MARK: - Dialog
 
-    private func present(draftId: String, bridge: TFQaBridge, scene: UIWindowScene) {
-        let overlay = TFQaOverlayWindow(windowScene: scene)
+    private func present(draftId: String, bridge: QaBridge, scene: UIWindowScene) {
+        let overlay = QaOverlayWindow(windowScene: scene)
         overlay.backgroundColor = .clear
         overlay.windowLevel = .alert + 2
-        overlay.rootViewController = TFQaOverlayViewController()
+        overlay.rootViewController = QaOverlayViewController()
         overlay.isHidden = false
         window = overlay
         // Before presenting: a text field that takes focus in a window that is not key gets a
         // caret and no keyboard.
-        hostKeyWindow = scene.windows.first { $0.isKeyWindow && !($0 is TFQaOverlayWindow) }
-            ?? scene.windows.first { !($0 is TFQaOverlayWindow) && !$0.isHidden && $0.windowLevel == .normal }
+        hostKeyWindow = scene.windows.first { $0.isKeyWindow && !($0 is QaOverlayWindow) }
+            ?? scene.windows.first { !($0 is QaOverlayWindow) && !$0.isHidden && $0.windowLevel == .normal }
         overlay.makeKey()
 
         let disclosure = bridge.qaUserReportDisclosure
@@ -106,7 +106,7 @@ public final class TFShakeReporter {
         overlay.rootViewController?.present(alert, animated: true)
     }
 
-    private func confirm(_ result: TFKitUserReportResult) {
+    private func confirm(_ result: KitUserReportResult) {
         let message: String
         switch result {
         case .sent: message = "Thanks — your report was sent."
@@ -141,8 +141,8 @@ public final class TFShakeReporter {
         typealias MotionEnded = @convention(c) (UIWindow, Selector, UIEvent.EventSubtype, UIEvent?) -> Void
         let original = unsafeBitCast(method_getImplementation(method), to: MotionEnded.self)
         let hook: @convention(block) (UIWindow, UIEvent.EventSubtype, UIEvent?) -> Void = { window, motion, event in
-            if motion == .motionShake, !(window is TFQaOverlayWindow) {
-                MainActor.assumeIsolated { TFShakeReporter.shared.shakeDetected() }
+            if motion == .motionShake, !(window is QaOverlayWindow) {
+                MainActor.assumeIsolated { ShakeReporter.shared.shakeDetected() }
             }
             original(window, selector, motion, event)
         }

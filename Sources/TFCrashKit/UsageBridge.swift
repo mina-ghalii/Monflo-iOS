@@ -4,9 +4,9 @@ import UIKit
 /// (docs/PRODUCT_ANALYTICS_PLAN.md).
 ///
 /// Thin on purpose: sampling, consent, the screen denylist, caps, rage taps and funnels all live
-/// in the shared `TFUsage`. This side only says what was tapped and whether its coordinates may
+/// in the shared `Usage`. This side only says what was tapped and whether its coordinates may
 /// be kept.
-public protocol TFUsageBridge: AnyObject {
+public protocol UsageBridge: AnyObject {
     /// Whether taps should be reported right now.
     var usageIsCollecting: Bool { get }
     /// True once the Flutter layer reports its own taps; native then skips Flutter surfaces.
@@ -31,7 +31,7 @@ public protocol TFUsageBridge: AnyObject {
 }
 
 /// What a tap landed on, for product analytics. Pure UIKit inspection, unit-testable.
-public struct TFUsageTapInfo: Equatable {
+public struct UsageTapInfo: Equatable {
     /// The view under the touch has text input, secure entry, a `maskedViews` match, or is in a
     /// keyboard window: keep no coordinates (the element is still counted).
     public let sensitive: Bool
@@ -44,15 +44,15 @@ public struct TFUsageTapInfo: Equatable {
     ///
     /// - `inMarkedRegion`: the touch is inside a `View.monfloMasked()` region.
     /// - `swiftUIMasksMarked`: the host declared it marks its sensitive SwiftUI views
-    ///   (`TFCrashIOS.setSwiftUIMasksMarked(true)`), so a SwiftUI surface no longer fails closed.
+    ///   (`CrashIOS.setSwiftUIMasksMarked(true)`), so a SwiftUI surface no longer fails closed.
     public static func inspect(
         _ view: UIView?,
         window: UIWindow?,
         maskedViews: [String],
         inMarkedRegion: Bool = false,
         swiftUIMasksMarked: Bool = false
-    ) -> TFUsageTapInfo {
-        let rules = TFQaPixelMaskRules(maskedViews: maskedViews)
+    ) -> UsageTapInfo {
+        let rules = QaPixelMaskRules(maskedViews: maskedViews)
         var sensitive = inMarkedRegion || (window.map(isKeyboardWindow) ?? false)
         var interactive = false
         var opaque = false
@@ -94,7 +94,7 @@ public struct TFUsageTapInfo: Equatable {
         // host declared that it marks those views with `monfloMasked()` instead.
         if opaque && !flutter && !maskedViews.isEmpty && !swiftUIMasksMarked { sensitive = true }
         // Inside SwiftUI or Flutter a "no" from UIKit means nothing: report "can't tell".
-        return TFUsageTapInfo(
+        return UsageTapInfo(
             sensitive: sensitive,
             interactive: interactive ? true : (opaque ? nil : false),
             flutter: flutter
@@ -102,7 +102,7 @@ public struct TFUsageTapInfo: Equatable {
     }
 
     private static func isTapRecognizer(_ recognizer: UIGestureRecognizer) -> Bool {
-        guard recognizer.isEnabled, !(recognizer.delegate is TFTouchObserver) else { return false }
+        guard recognizer.isEnabled, !(recognizer.delegate is TouchObserver) else { return false }
         return recognizer is UITapGestureRecognizer || recognizer is UILongPressGestureRecognizer
     }
 

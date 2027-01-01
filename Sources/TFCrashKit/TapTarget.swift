@@ -7,7 +7,7 @@ import UIKit
 /// those become what they are on screen: "List row 3", "Button", "SwiftUI view".
 ///
 /// Never text: `accessibilityLabel`, titles and values routinely contain user data.
-enum TFTapTarget {
+enum TapTarget {
 
     static func name(for view: UIView?) -> String? {
         guard let view else { return nil }

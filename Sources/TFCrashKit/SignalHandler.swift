@@ -21,7 +21,7 @@ import Foundation
 ///  - restores the previous handler and re-raises, so other crash reporters still see the signal.
 ///
 /// The record it writes is converted to the shared JSON format on the *next* launch, by
-/// `TFNativeCrashConverter`, where allocation is free again.
+/// `NativeCrashConverter`, where allocation is free again.
 ///
 /// # Known limitation
 ///
@@ -32,7 +32,7 @@ import Foundation
 /// to the function. This alias picks the struct.
 private typealias CSigAction = Darwin.sigaction
 
-public enum TFSignalHandler {
+public enum SignalHandler {
 
     private static let handledSignals: [Int32] = [
         SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGSYS, SIGTRAP,
@@ -64,17 +64,17 @@ public enum TFSignalHandler {
             open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o600)
         }
         guard recordFD >= 0 else {
-            TFKitLog.write("Monflo [TFCrash] ERROR could not open the crash record; native crashes will not be captured")
+            KitLog.write("Monflo [TFCrash] ERROR could not open the crash record; native crashes will not be captured")
             return
         }
 
         // backtrace() allocates on its first invocation. Do that here, not in the handler.
         _ = backtrace(frameBuffer, Int32(maxFrames))
-        TFCrashMessage.prepare()
+        CrashMessage.prepare()
 
         var action = CSigAction()
         action.__sigaction_u.__sa_sigaction = { signalNumber, info, context in
-            TFSignalHandler.handle(signalNumber: signalNumber, info: info, context: context)
+            SignalHandler.handle(signalNumber: signalNumber, info: info, context: context)
         }
         action.sa_flags = Int32(SA_SIGINFO | SA_ONSTACK)
         sigemptyset(&action.sa_mask)
@@ -104,7 +104,7 @@ public enum TFSignalHandler {
             open(path, O_CREAT | O_WRONLY | O_TRUNC, 0o600)
         }
         guard newFD >= 0 else {
-            TFKitLog.write("Monflo [TFCrash] ERROR could not re-arm the crash record; keeping the previous one")
+            KitLog.write("Monflo [TFCrash] ERROR could not re-arm the crash record; keeping the previous one")
             return
         }
 
@@ -174,7 +174,7 @@ public enum TFSignalHandler {
             // Last, and after the sync: the record is complete without it. Only for the signals a
             // runtime raises on purpose; for a bad access the text would be about something else.
             if signalNumber == SIGTRAP || signalNumber == SIGABRT || signalNumber == SIGILL {
-                TFCrashMessage.withMessage { bytes, length in
+                CrashMessage.withMessage { bytes, length in
                     writeCString("message\n")
                     _ = write(recordFD, bytes, length)
                 }

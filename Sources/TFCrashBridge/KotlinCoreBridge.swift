@@ -1,5 +1,5 @@
 //
-//  TFKotlinCoreBridge.swift
+//  KotlinCoreBridge.swift
 //
 //  The one file that depends on BOTH the Kotlin XCFramework and TFCrashKit.
 //
@@ -10,14 +10,14 @@
 //  Two things about the generated Kotlin/Native API shape the code below, and both are easy to
 //  get wrong:
 //
-//   1. **Kotlin enums are classes, not Swift enums.** `TFCaptureTrigger.tap` is a class property
+//   1. **Kotlin enums are classes, not Swift enums.** `CaptureTrigger.tap` is a class property
 //      returning an object. You cannot `switch` over them and they have no `rawValue`; compare
 //      with `===` or read `.name`.
 //   2. **Kotlin default arguments do not survive to Objective-C.** Every initialiser parameter
-//      is required, so `TFCrashConfig(...)` here spells out all twenty-three.
+//      is required, so `CrashConfig(...)` here spells out all twenty-five.
 //   3. **The Kotlin class `Monflo` shadows the module of the same name**, so
 //      `Monflo.SomeType` will not resolve. TFCrashKit's mirror types therefore
-//      carry a `TFKit` prefix where they would otherwise collide, and unqualified names
+//      carry a `Kit` prefix where they would otherwise collide, and unqualified names
 //      here always mean the Kotlin ones.
 //
 
@@ -25,8 +25,8 @@ import Foundation
 import TFCrashKit
 import Monflo // the Kotlin XCFramework
 
-/// Adapts the Kotlin `Monflo` object to the `TFCrashCore` protocol TFCrashKit expects.
-public final class TFKotlinCoreBridge: TFCrashCore {
+/// Adapts the Kotlin `Monflo` object to the `CrashCore` protocol TFCrashKit expects.
+public final class KotlinCoreBridge: CrashCore {
 
     public init() {}
 
@@ -34,12 +34,12 @@ public final class TFKotlinCoreBridge: TFCrashCore {
 
     // MARK: - Redaction
 
-    public func activeRedactionRules() -> TFRedactionRules {
+    public func activeRedactionRules() -> RedactionRules {
         let policy = Monflo.shared.activeRedactionPolicy()
-        return TFRedactionRules(
+        return RedactionRules(
             // `.name` is the Kotlin enum constant, e.g. "MASK_ALL", which is exactly the raw
-            // value TFMaskLevel uses. Falling back to .maskAll keeps this fail-closed.
-            maskLevel: TFKitMaskLevel(rawValue: policy.maskLevel.name) ?? .maskAll,
+            // value MaskLevel uses. Falling back to .maskAll keeps this fail-closed.
+            maskLevel: KitMaskLevel(rawValue: policy.maskLevel.name) ?? .maskAll,
             maskImages: policy.maskImages,
             screenDenylist: Set(policy.screenDenylist.compactMap { $0 as? String }),
             textAllowlist: Set(policy.textAllowlist.compactMap { $0 as? String }),
@@ -49,7 +49,7 @@ public final class TFKotlinCoreBridge: TFCrashCore {
 
     // MARK: - Frames
 
-    public func beginFrameCapture(trigger: TFKitCaptureTrigger) -> Int64? {
+    public func beginFrameCapture(trigger: KitCaptureTrigger) -> Int64? {
         Monflo.shared.beginFrameCapture(trigger: kotlinTrigger(trigger))?.int64Value
     }
 
@@ -59,13 +59,13 @@ public final class TFKotlinCoreBridge: TFCrashCore {
 
     public func submitFrame(
         sequence: Int64,
-        root: TFNode,
-        trigger: TFKitCaptureTrigger,
+        root: Node,
+        trigger: KitCaptureTrigger,
         width: Float,
         height: Float,
         density: Float,
         orientation: String?,
-        touch: TFTouch?,
+        touch: Touch?,
         captureCostMs: Int64
     ) {
         Monflo.shared.submitFrame(
@@ -77,22 +77,22 @@ public final class TFKotlinCoreBridge: TFCrashCore {
             density: density,
             orientation: orientation,
             touch: touch.map {
-                TFTouchPoint(x: $0.x, y: $0.y, targetLabel: $0.target)
+                TouchPoint(x: $0.x, y: $0.y, targetLabel: $0.target)
             },
             captureCostMs: captureCostMs
         )
     }
 
-    private func kotlinNode(_ node: TFNode) -> TFWireframeNode { tfKotlinNode(node) }
+    private func kotlinNode(_ node: Node) -> WireframeNode { tfKotlinNode(node) }
 
     // MARK: - Breadcrumbs & context
 
     public func leaveTapBreadcrumb(target: String?, frameSequence: Int64?) {
         Monflo.shared.leaveBreadcrumb(
-            type: TFBreadcrumbType.tap,
+            type: BreadcrumbType.tap,
             category: "touch",
             message: target ?? "unidentified",
-            level: TFBreadcrumbLevel.info,
+            level: BreadcrumbLevel.info,
             data: [:],
             frameSequence: frameSequence.map { KotlinLong(longLong: $0) }
         )
@@ -112,42 +112,58 @@ public final class TFKotlinCoreBridge: TFCrashCore {
         record(type: type, message: message, stack: stack, layer: .dart, fatal: fatal)
     }
 
-    private func record(type: String, message: String?, stack: String?, layer: TFErrorLayer, fatal: Bool) {
+    public func recordUncaughtException(
+        type: String, message: String?, stack: String, timestampMs: Int64, sessionId: String
+    ) -> Bool {
+        guard Monflo.shared.activeSessionId == sessionId else { return false }
+        let event = event(type: type, message: message, stack: stack, layer: .ios, fatal: true, timestampMs: timestampMs)
+        Monflo.shared.persistFatalEvent(event: event)
+        Monflo.shared.uploadFatalNow(event: event)
+        return true
+    }
+
+    private func record(type: String, message: String?, stack: String?, layer: ErrorLayer, fatal: Bool) {
+        Monflo.shared.recordError(
+            event: event(type: type, message: message, stack: stack, layer: layer, fatal: fatal, timestampMs: Self.nowMs())
+        )
+    }
+
+    private func event(
+        type: String, message: String?, stack: String?, layer: ErrorLayer, fatal: Bool, timestampMs: Int64
+    ) -> CrashEvent {
         // `Thread.callStackSymbols` text becomes real frames, so the error is grouped by where it
         // happened and a dSYM can add files and lines. Anything else is kept as text only.
-        let parsed = layer == .ios ? stack.map { TFNativeCrashConverter.parseCallStack($0) } : nil
+        let parsed = layer == .ios ? stack.map { NativeCrashConverter.parseCallStack($0) } : nil
 
-        Monflo.shared.recordError(
-            event: TFCrashEvent(
-                id: UUID().uuidString,
-                kind: fatal ? TFEventKind.crash : TFEventKind.handled,
-                timestampMs: Self.nowMs(),
-                fatal: fatal,
-                exception: TFExceptionInfo(
-                    type: type,
-                    value: message,
-                    layer: layer,
-                    frames: (parsed?.frames ?? []).map {
-                        TFStackFrame(
-                            symbol: $0.symbol, file: nil, line: nil, column: nil,
-                            instructionAddress: $0.address, module: $0.module, inApp: $0.isApp
-                        )
-                    },
-                    rawStackTrace: stack,
-                    cause: nil,
-                    signal: nil,
-                    signalCode: nil,
-                    faultAddress: nil
-                ),
-                threads: [],
-                binaryImages: (parsed?.images ?? []).map {
-                    TFBinaryImage(
-                        name: $0.name, uuid: $0.uuid, baseAddress: $0.base,
-                        size: KotlinLong(longLong: Int64($0.size)), arch: $0.arch
+        return CrashEvent(
+            id: UUID().uuidString,
+            kind: fatal ? EventKind.crash : EventKind.handled,
+            timestampMs: timestampMs,
+            fatal: fatal,
+            exception: ExceptionInfo(
+                type: type,
+                value: message,
+                layer: layer,
+                frames: (parsed?.frames ?? []).map {
+                    StackFrame(
+                        symbol: $0.symbol, file: nil, line: nil, column: nil,
+                        instructionAddress: $0.address, module: $0.module, inApp: $0.isApp
                     )
                 },
-                diagnostic: nil
-            )
+                rawStackTrace: stack,
+                cause: nil,
+                signal: nil,
+                signalCode: nil,
+                faultAddress: nil
+            ),
+            threads: [],
+            binaryImages: (parsed?.images ?? []).map {
+                BinaryImage(
+                    name: $0.name, uuid: $0.uuid, baseAddress: $0.base,
+                    size: KotlinLong(longLong: Int64($0.size)), arch: $0.arch
+                )
+            },
+            diagnostic: nil
         )
     }
 
@@ -158,15 +174,15 @@ public final class TFKotlinCoreBridge: TFCrashCore {
         timestampMs: Int64
     ) {
         Monflo.shared.recordError(
-            event: TFCrashEvent(
+            event: CrashEvent(
                 id: UUID().uuidString,
-                kind: TFEventKind.postMortem,
+                kind: EventKind.postMortem,
                 timestampMs: timestampMs,
                 fatal: true,
-                exception: TFExceptionInfo(
+                exception: ExceptionInfo(
                     type: type,
                     value: message,
-                    layer: TFErrorLayer.ios,
+                    layer: ErrorLayer.ios,
                     frames: [],
                     rawStackTrace: nil,
                     cause: nil,
@@ -191,7 +207,7 @@ public final class TFKotlinCoreBridge: TFCrashCore {
     /// the network was unknown or metered goes out as soon as an unmetered path appears, not at
     /// the next launch.
     public func onNetworkChange() {
-        TFCrashIOS.syncHostInfo()
+        CrashIOS.syncHostInfo()
         Monflo.shared.flush()
     }
 
@@ -200,74 +216,147 @@ public final class TFKotlinCoreBridge: TFCrashCore {
     static func nowMs() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
 
     private func kotlinTrigger(
-        _ trigger: TFKitCaptureTrigger
-    ) -> TFCaptureTrigger {
+        _ trigger: KitCaptureTrigger
+    ) -> CaptureTrigger {
         switch trigger {
-        case .tap: return TFCaptureTrigger.tap
-        case .navigation: return TFCaptureTrigger.navigation
-        case .periodic: return TFCaptureTrigger.periodic
-        case .lifecycle: return TFCaptureTrigger.lifecycle
-        case .manual: return TFCaptureTrigger.manual
+        case .tap: return CaptureTrigger.tap
+        case .navigation: return CaptureTrigger.navigation
+        case .periodic: return CaptureTrigger.periodic
+        case .lifecycle: return CaptureTrigger.lifecycle
+        case .manual: return CaptureTrigger.manual
         }
     }
 
-    private func kotlinNodeType(_ type: TFNodeType) -> TFWireframeNodeType { tfKotlinNodeType(type) }
+    private func kotlinNodeType(_ type: NodeType) -> WireframeNodeType { tfKotlinNodeType(type) }
+}
+
+// MARK: - Request tracing
+
+/// Every rule (hosts, consent, what is remembered) is in the shared `AppRequests`.
+extension KotlinCoreBridge: TraceBridge {
+
+    public var traceHosts: [String] { AppRequests.shared.tracedHosts }
+
+    public func traceHeaders(url: String, traceparent: String?, baggage: String?) -> [String: String] {
+        AppRequests.shared.headers(url: url, existingTraceparent: traceparent, existingBaggage: baggage)
+    }
+
+    public func traceFinished(
+        method: String, url: String, traceparent: String?, statusCode: Int,
+        error: String?, durationMs: Int64, saveHeader: String?
+    ) {
+        AppRequests.shared.finished(
+            method: method, url: url, traceparent: traceparent, statusCode: Int32(statusCode),
+            error: error, durationMs: durationMs, saveHeader: saveHeader
+        )
+    }
+}
+
+// MARK: - The app's log
+
+extension KotlinCoreBridge: LogBridge {
+    public func writeLog(
+        level: String, message: String, stack: String?, attributes: [String: String], logger: String?, traceId: String?
+    ) {
+        MonfloLog.shared.write(
+            level: level, message: message, stack: stack, attributes: attributes, logger: logger, traceId: traceId
+        )
+    }
+}
+
+/// The app's log, from Swift:
+///
+/// ```swift
+/// MonfloLog.info("Loads opened", ["count": "12"])
+/// MonfloLog.warning("Signature upload retried 3 times")
+/// MonfloLog.error("Could not accept the load", error: error, ["loadId": id])
+/// ```
+///
+/// Lines stay on the phone. A warning or an error saves the session in Monflo; a session with only
+/// debug and info lines is never saved. Passwords, tokens and card numbers are replaced on the
+/// phone, but a name or an address in a message can't be recognised: leave those out.
+///
+/// `error` is recorded as its type, domain and code, never its description, which can carry user
+/// content. Safe from any thread; never waits for the network.
+public extension MonfloLog {
+    static func debug(_ message: String, _ attributes: [String: String] = [:], logger: String? = nil) {
+        shared.write(level: "debug", message: message, stack: nil, attributes: attributes, logger: logger, traceId: nil)
+    }
+
+    static func info(_ message: String, _ attributes: [String: String] = [:], logger: String? = nil) {
+        shared.write(level: "info", message: message, stack: nil, attributes: attributes, logger: logger, traceId: nil)
+    }
+
+    static func warning(_ message: String, error: Error? = nil, _ attributes: [String: String] = [:], logger: String? = nil) {
+        shared.write(level: "warning", message: message, stack: describe(error), attributes: attributes, logger: logger, traceId: nil)
+    }
+
+    static func error(_ message: String, error: Error? = nil, _ attributes: [String: String] = [:], logger: String? = nil) {
+        shared.write(level: "error", message: message, stack: describe(error), attributes: attributes, logger: logger, traceId: nil)
+    }
+
+    private static func describe(_ error: Error?) -> String? {
+        guard let error else { return nil }
+        let details = error as NSError
+        let calls = Thread.callStackSymbols.dropFirst(2).prefix(40).joined(separator: "\n")
+        return "\(String(reflecting: type(of: error))): \(details.domain) \(details.code)\n\(calls)"
+    }
 }
 
 // MARK: - Performance
 
-/// The core bridge is also the performance bridge, so `TFCrashBootstrap` and the Flutter plugin
-/// find it with `core as? TFPerfBridge` and no host needs a second registration call.
+/// The core bridge is also the performance bridge, so `CrashBootstrap` and the Flutter plugin
+/// find it with `core as? PerfBridge` and no host needs a second registration call.
 ///
 /// Thin on purpose: every rule (sampling, caps, templating, denied hosts) is in the shared
-/// `TFPerformance`.
-extension TFKotlinCoreBridge: TFPerfBridge {
+/// `Performance`.
+extension KotlinCoreBridge: PerfBridge {
 
-    public var perfState: String { TFPerformance.shared.stateName }
+    public var perfState: String { Performance.shared.stateName }
 
-    public var perfIsCollecting: Bool { TFPerformance.shared.isCollecting }
+    public var perfIsCollecting: Bool { Performance.shared.isCollecting }
 
-    public var perfNetworkSampleRate: Double { TFPerformance.shared.activeNetworkSampleRate }
+    public var perfNetworkSampleRate: Double { Performance.shared.activeNetworkSampleRate }
 
-    public func perfShouldMeasureRequest() -> Bool { TFPerformance.shared.shouldMeasureRequest() }
+    public func perfShouldMeasureRequest() -> Bool { Performance.shared.shouldMeasureRequest() }
 
     public func perfRecordAppStart(cold: Bool, durationMs: Int64) {
-        TFPerformance.shared.recordAppStart(cold: cold, durationMs: durationMs)
+        Performance.shared.recordAppStart(cold: cold, durationMs: durationMs)
     }
 
     public func perfRecordColdStartIfMissing(durationMs: Int64) {
-        TFPerformance.shared.recordColdStartIfMissing(durationMs: durationMs)
+        Performance.shared.recordColdStartIfMissing(durationMs: durationMs)
     }
 
     public func perfMarkScreenStart(_ screen: String) {
-        TFPerformance.shared.markScreenStart(screen: screen)
+        Performance.shared.markScreenStart(screen: screen)
     }
 
     public func perfRecordScreenTtid(screen: String, durationMs: Int64) {
-        TFPerformance.shared.recordScreenTtid(screen: screen, durationMs: durationMs)
+        Performance.shared.recordScreenTtid(screen: screen, durationMs: durationMs)
     }
 
     public func perfRecordScreenTtfd(screen: String, durationMs: Int64) {
-        TFPerformance.shared.recordScreenTtfd(screen: screen, durationMs: durationMs)
+        Performance.shared.recordScreenTtfd(screen: screen, durationMs: durationMs)
     }
 
     public func perfReportFullyDrawn(_ screen: String) {
-        TFPerformance.shared.reportFullyDrawn(screen: screen)
+        Performance.shared.reportFullyDrawn(screen: screen)
     }
 
     public func perfRecordFrames(screen: String?, total: Int64, slow: Int64, frozen: Int64, fromFlutter: Bool) {
-        TFPerformance.shared.recordFrames(
+        Performance.shared.recordFrames(
             screen: screen, total: total, slow: slow, frozen: frozen, fromFlutter: fromFlutter
         )
     }
 
     public func perfRecordHang(durationMs: Int64) {
-        TFPerformance.shared.recordHang(durationMs: durationMs, screen: nil)
+        Performance.shared.recordHang(durationMs: durationMs, screen: nil)
     }
 
     /// `statusCode` 0 is the "no response" sentinel; Kotlin takes a nullable Int for it.
     public func perfRecordNetwork(method: String, url: String, statusCode: Int, durationMs: Int64) {
-        TFPerformance.shared.recordNetwork(
+        Performance.shared.recordNetwork(
             method: method,
             url: url,
             statusCode: statusCode > 0 ? KotlinInt(int: Int32(statusCode)) : nil,
@@ -276,25 +365,25 @@ extension TFKotlinCoreBridge: TFPerfBridge {
     }
 
     public func perfNoteRequest(method: String, url: String) {
-        TFPerformance.shared.noteRequest(method: method, url: url)
+        Performance.shared.noteRequest(method: method, url: url)
     }
 }
 
 // MARK: - Product analytics
 
-/// The core bridge is also the analytics bridge, so `TFTouchObserver` finds it with
-/// `core as? TFUsageBridge`. Every rule (consent, sampling, denylist, caps, rage taps, funnels)
-/// is in the shared `TFUsage`.
-extension TFKotlinCoreBridge: TFUsageBridge {
+/// The core bridge is also the analytics bridge, so `TouchObserver` finds it with
+/// `core as? UsageBridge`. Every rule (consent, sampling, denylist, caps, rage taps, funnels)
+/// is in the shared `Usage`.
+extension KotlinCoreBridge: UsageBridge {
 
-    public var usageIsCollecting: Bool { TFUsage.shared.isCollecting }
+    public var usageIsCollecting: Bool { Usage.shared.isCollecting }
 
-    public var usageFlutterReportsTaps: Bool { TFUsage.shared.flutterReportsTaps }
+    public var usageFlutterReportsTaps: Bool { Usage.shared.flutterReportsTaps }
 
-    public var usageHeatmapsEnabled: Bool { TFUsage.shared.heatmapsEnabled }
+    public var usageHeatmapsEnabled: Bool { Usage.shared.heatmapsEnabled }
 
     public func usageSetFlutterReportsTaps(_ value: Bool) {
-        TFUsage.shared.flutterReportsTaps = value
+        Usage.shared.flutterReportsTaps = value
     }
 
     public func usageTrack(_ name: String) {
@@ -311,7 +400,7 @@ extension TFKotlinCoreBridge: TFUsageBridge {
         coordinatesAllowed: Bool,
         interactive: Bool?
     ) {
-        TFUsage.shared.recordTap(
+        Usage.shared.recordTap(
             elementId: elementId,
             xPt: x,
             yPt: y,
@@ -330,8 +419,8 @@ extension TFKotlinCoreBridge: TFUsageBridge {
 /// tree and the QA path streams one — and neither should have to instantiate the other to get
 /// at it. Recursion depth is bounded by the serializer's own cap (40 on UIKit), so this cannot
 /// overflow the stack.
-func tfKotlinNode(_ node: TFNode) -> TFWireframeNode {
-    TFWireframeNode(
+func tfKotlinNode(_ node: Node) -> WireframeNode {
+    WireframeNode(
         type: tfKotlinNodeType(node.t),
         x: node.x,
         y: node.y,
@@ -350,76 +439,79 @@ func tfKotlinNode(_ node: TFNode) -> TFWireframeNode {
     )
 }
 
-func tfKotlinNodeType(_ type: TFNodeType) -> TFWireframeNodeType {
+func tfKotlinNodeType(_ type: NodeType) -> WireframeNodeType {
     switch type {
-    case .container: return TFWireframeNodeType.container
-    case .text: return TFWireframeNodeType.text
-    case .input: return TFWireframeNodeType.input
-    case .button: return TFWireframeNodeType.button
-    case .image: return TFWireframeNodeType.image
+    case .container: return WireframeNodeType.container
+    case .text: return WireframeNodeType.text
+    case .input: return WireframeNodeType.input
+    case .button: return WireframeNodeType.button
+    case .image: return WireframeNodeType.image
     // Kotlin/Native escapes the Swift keyword as `switch_`.
-    case .switch: return TFWireframeNodeType.switch_
-    case .progress: return TFWireframeNodeType.progress
-    case .list: return TFWireframeNodeType.list
-    case .web: return TFWireframeNodeType.web
-    case .opaque: return TFWireframeNodeType.opaque
-    case .unknown: return TFWireframeNodeType.unknown
+    case .switch: return WireframeNodeType.switch_
+    case .progress: return WireframeNodeType.progress
+    case .list: return WireframeNodeType.list
+    case .web: return WireframeNodeType.web
+    case .opaque: return WireframeNodeType.opaque
+    case .unknown: return WireframeNodeType.unknown
     }
 }
 
 // MARK: - QA live sessions
 
-/// Adapts the Kotlin `TFQaMode` object to the `TFQaBridge` protocol TFCrashKit expects.
+/// Adapts the Kotlin `QaMode` object to the `QaBridge` protocol TFCrashKit expects.
 ///
 /// Two interop details do all the work here:
 ///
 ///  - **`NSData`, not `ByteArray`.** Building a `KotlinByteArray` from a Swift `Data` is a boxed
 ///    per-byte loop across the interop boundary; on a 1 MB response body that is a million
-///    bridged calls. `TFQaIos` takes `NSData` and `memcpy`s it once. Swift bridges an `NSData`
+///    bridged calls. `QaIos` takes `NSData` and `memcpy`s it once. Swift bridges an `NSData`
 ///    parameter as `Data`, so the call sites below pass `Data` and no cast is needed — writing
 ///    `as NSData` there is a type error, not a no-op.
 ///  - **Sentinels, not optionals.** Kotlin/Native exposes a nullable `Long` as `KotlinLong?`, so
 ///    `-1` stands in for "no frame" and `0` for "no status code". Both are values a real one can
 ///    never take.
-public final class TFKotlinQaBridge: TFQaBridge {
+public final class KotlinQaBridge: QaBridge {
 
     public init() {}
 
-    public var qaState: TFKitQaState {
+    public var qaState: KitQaState {
         // Kotlin enum constants come across as `.name` strings. Anything unrecognised means a
         // version skew between the framework and this file; `.unavailable` is the safe reading.
-        TFKitQaState(rawValue: TFQaIos.shared.state.lowercased()) ?? .unavailable
+        KitQaState(rawValue: QaIos.shared.state.lowercased()) ?? .unavailable
     }
 
-    public var qaCapturesScreenshots: Bool { TFQaIos.shared.capturesScreenshots }
-    public var qaCapturesFrames: Bool { TFQaIos.shared.capturesFrames }
-    public var qaIsAvailable: Bool { TFQaIos.shared.isAvailable }
-    public var qaMaskedViews: [String] { TFQaIos.shared.maskedViews }
-    public var qaRecordingStartedAtMs: Int64 { TFQaIos.shared.recordingStartedAtMs }
-    public var qaRecordingSummary: String { TFQaIos.shared.recordingSummary }
-    public var qaPortalURL: String? { TFQaIos.shared.portalUrl }
+    public var qaCapturesScreenshots: Bool { QaIos.shared.capturesScreenshots }
+    public var qaCapturesFrames: Bool { QaIos.shared.capturesFrames }
+    public var qaIsAvailable: Bool { QaIos.shared.isAvailable }
+    public var qaMaskedViews: [String] { QaIos.shared.maskedViews }
+    public var qaMasksAllText: Bool { QaIos.shared.masksAllText }
+    public var qaMasksImages: Bool { QaIos.shared.masksImages }
+    public var qaMasksSolid: Bool { QaIos.shared.masksSolid }
+    public var qaRecordingStartedAtMs: Int64 { QaIos.shared.recordingStartedAtMs }
+    public var qaRecordingSummary: String { QaIos.shared.recordingSummary }
+    public var qaPortalURL: String? { QaIos.shared.portalUrl }
 
-    private var listenerBox: TFQaListenerBox?
+    private var listenerBox: QaListenerBox?
 
-    public func qaSetObserver(_ observer: TFQaObserver?) {
+    public func qaSetObserver(_ observer: QaObserver?) {
         guard let observer else {
-            TFQaIos.shared.setListener(listener: nil)
+            QaIos.shared.setListener(listener: nil)
             listenerBox = nil
             return
         }
         // Retained here: Kotlin holds the listener weakly-ish through interop and a box that
         // only the call stack owned would be deallocated before the first callback.
-        let box = TFQaListenerBox(observer: observer)
+        let box = QaListenerBox(observer: observer)
         listenerBox = box
-        TFQaIos.shared.setListener(listener: box)
+        QaIos.shared.setListener(listener: box)
     }
 
     public func qaStartSession(title: String, reporter: String) {
-        TFQaIos.shared.startSession(title: title, reporter: reporter)
+        QaIos.shared.startSession(title: title, reporter: reporter)
     }
 
     public func qaEndSession(notes: String) {
-        TFQaIos.shared.endSession(notes: notes)
+        QaIos.shared.endSession(notes: notes)
     }
 
     public func qaRecordStep(
@@ -429,7 +521,7 @@ public final class TFKotlinQaBridge: TFQaBridge {
         details: String?,
         frameSequence: Int64
     ) {
-        TFQaIos.shared.recordStep(
+        QaIos.shared.recordStep(
             kind: kind,
             screen: screen,
             target: target,
@@ -439,31 +531,31 @@ public final class TFKotlinQaBridge: TFQaBridge {
     }
 
     public func qaRecordLog(level: String, tag: String?, message: String) {
-        TFQaIos.shared.recordLog(level: level, tag: tag, message: message)
+        QaIos.shared.recordLog(level: level, tag: tag, message: message)
     }
 
-    public var qaUserReportsEnabled: Bool { TFQaIos.shared.userReportsEnabled }
-    public var qaUserReportDisclosure: String { TFQaIos.shared.userReportDisclosure }
+    public var qaUserReportsEnabled: Bool { QaIos.shared.userReportsEnabled }
+    public var qaUserReportDisclosure: String { QaIos.shared.userReportDisclosure }
 
     public func qaBeginUserReport() -> String? {
-        TFQaIos.shared.beginUserReport()
+        QaIos.shared.beginUserReport()
     }
 
-    public func qaSubmitUserReport(draftId: String, description: String) -> TFKitUserReportResult {
-        TFKitUserReportResult(rawValue: TFQaIos.shared.submitUserReport(draftId: draftId, description: description))
+    public func qaSubmitUserReport(draftId: String, description: String) -> KitUserReportResult {
+        KitUserReportResult(rawValue: QaIos.shared.submitUserReport(draftId: draftId, description: description))
             ?? .notAllowed
     }
 
     public func qaDiscardUserReport(draftId: String) {
-        TFQaIos.shared.discardUserReport(draftId: draftId)
+        QaIos.shared.discardUserReport(draftId: draftId)
     }
 
     public func qaTraceHeaders(url: String, traceparent: String?, baggage: String?) -> [String: String] {
-        TFQaIos.shared.traceHeaders(url: url, traceparent: traceparent, baggage: baggage)
+        QaIos.shared.traceHeaders(url: url, traceparent: traceparent, baggage: baggage)
     }
 
-    public func qaRecordNetwork(_ exchange: TFQaHttpExchange) {
-        TFQaIos.shared.recordNetwork(
+    public func qaRecordNetwork(_ exchange: QaHttpExchange) {
+        QaIos.shared.recordNetwork(
             method: exchange.method,
             url: exchange.url,
             statusCode: Int32(exchange.statusCode ?? 0),
@@ -490,7 +582,7 @@ public final class TFKotlinQaBridge: TFQaBridge {
         note: String?,
         kind: String
     ) {
-        TFQaIos.shared.recordScreenshot(
+        QaIos.shared.recordScreenshot(
             image: image,
             contentType: contentType,
             width: Int32(width),
@@ -503,48 +595,48 @@ public final class TFKotlinQaBridge: TFQaBridge {
     }
 
     public func qaCaptureFailed() {
-        TFQaIos.shared.captureFailed()
+        QaIos.shared.captureFailed()
     }
 
     public func qaAcknowledgeNotice(_ accepted: Bool) {
-        TFQaIos.shared.acknowledgeNotice(accepted: accepted)
+        QaIos.shared.acknowledgeNotice(accepted: accepted)
     }
 
     public func qaRecordFrame(
-        root: TFNode,
-        trigger: TFKitCaptureTrigger,
+        root: Node,
+        trigger: KitCaptureTrigger,
         width: Float,
         height: Float,
         density: Float,
         orientation: String?,
-        touch: TFTouch?
+        touch: Touch?
     ) {
-        TFQaMode.shared.recordFrame(
+        QaMode.shared.recordFrame(
             root: tfKotlinNode(root),
             trigger: trigger.rawValue,
             width: width,
             height: height,
             density: density,
             orientation: orientation,
-            touch: touch.map { TFTouchPoint(x: $0.x, y: $0.y, targetLabel: $0.target) }
+            touch: touch.map { TouchPoint(x: $0.x, y: $0.y, targetLabel: $0.target) }
         )
     }
 }
 
-/// Bridges Kotlin's `TFQaListener` interface to the Swift `TFQaObserver` protocol.
-private final class TFQaListenerBox: NSObject, TFQaListener {
+/// Bridges Kotlin's `QaListener` interface to the Swift `QaObserver` protocol.
+private final class QaListenerBox: NSObject, QaListener {
 
-    private weak var observer: TFQaObserver?
+    private weak var observer: QaObserver?
 
-    init(observer: TFQaObserver) {
+    init(observer: QaObserver) {
         self.observer = observer
     }
 
-    /// `state` here is the *Kotlin* `TFQaState` — a class, not a Swift enum, so it has `.name`
-    /// and no `rawValue`. TFCrashKit's mirror is `TFKitQaState` precisely so this line can name
+    /// `state` here is the *Kotlin* `QaState` — a class, not a Swift enum, so it has `.name`
+    /// and no `rawValue`. TFCrashKit's mirror is `KitQaState` precisely so this line can name
     /// both without ambiguity.
-    func onStateChanged(state: TFQaState) {
-        observer?.qaStateChanged(TFKitQaState(rawValue: state.name.lowercased()) ?? .unavailable)
+    func onStateChanged(state: QaState) {
+        observer?.qaStateChanged(KitQaState(rawValue: state.name.lowercased()) ?? .unavailable)
     }
 
     func onPortalUrl(url: String) {
@@ -559,7 +651,7 @@ private final class TFQaListenerBox: NSObject, TFQaListener {
     /// shared core waiting for an image that will never come.
     func onCaptureRequest(kind: String, scale: Float) {
         guard let observer else {
-            TFQaIos.shared.captureFailed()
+            QaIos.shared.captureFailed()
             return
         }
         observer.qaCaptureRequested(kind: kind, scale: scale)
@@ -568,7 +660,7 @@ private final class TFQaListenerBox: NSObject, TFQaListener {
     /// Declines when nobody is observing: nothing records without an acknowledged notice.
     func onRecordingNotice(message: String) {
         guard let observer else {
-            TFQaIos.shared.acknowledgeNotice(accepted: false)
+            QaIos.shared.acknowledgeNotice(accepted: false)
             return
         }
         observer.qaRecordingNoticeRequested(message)
@@ -577,12 +669,12 @@ private final class TFQaListenerBox: NSObject, TFQaListener {
 
 // MARK: - Host integration
 
-public enum TFCrashIOS {
+public enum CrashIOS {
 
-    /// Builds a `TFCrashConfig`.
+    /// Builds a `CrashConfig`.
     ///
     /// A convenience wrapper because Kotlin default arguments are lost in the Objective-C
-    /// interop: the generated initialiser requires all twenty-three parameters, and spelling them
+    /// interop: the generated initialiser requires all twenty-five parameters, and spelling them
     /// out at every call site is how one of them silently ends up wrong.
     ///
     /// `environment` is not needed: the server reads the environment from the API key. It only
@@ -592,7 +684,7 @@ public enum TFCrashIOS {
         apiKey: String,
         environment: String = "production",
         sessionContextEnabled: Bool = false,
-        redactionPolicy: TFRedactionPolicy = TFRedactionPolicy.companion.STRICT,
+        redactionPolicy: RedactionPolicy = RedactionPolicy.companion.STRICT,
         sessionContextSampleRate: Double = 0.05,
         maxFrames: Int32 = 30,
         captureThrottleMs: Int64 = 500,
@@ -610,9 +702,11 @@ public enum TFCrashIOS {
         performanceEnabled: Bool = true,
         performanceSampleRate: Double = 1.0,
         analyticsEnabled: Bool = true,
-        analyticsSampleRate: Double = 1.0
-    ) -> TFCrashConfig {
-        TFCrashConfig(
+        analyticsSampleRate: Double = 1.0,
+        autoSaveEnabled: Bool = true,
+        crashUploadTimeoutMs: Int64 = 2_000
+    ) -> CrashConfig {
+        CrashConfig(
             endpoint: endpoint,
             apiKey: apiKey,
             environment: environment,
@@ -635,7 +729,9 @@ public enum TFCrashIOS {
             performanceEnabled: performanceEnabled,
             performanceSampleRate: performanceSampleRate,
             analyticsEnabled: analyticsEnabled,
-            analyticsSampleRate: analyticsSampleRate
+            analyticsSampleRate: analyticsSampleRate,
+            autoSaveEnabled: autoSaveEnabled,
+            crashUploadTimeoutMs: crashUploadTimeoutMs
         )
     }
 
@@ -643,15 +739,29 @@ public enum TFCrashIOS {
     public static func strictPolicy(
         screenDenylist: Set<String> = [],
         textAllowlist: Set<String> = []
-    ) -> TFRedactionPolicy {
-        TFRedactionPolicy(
-            maskLevel: TFMaskLevel.maskAll,
+    ) -> RedactionPolicy {
+        RedactionPolicy(
+            maskLevel: MaskLevel.maskAll,
             maskImages: true,
             screenDenylist: screenDenylist,
             textAllowlist: textAllowlist,
             labelDenylist: []
         )
     }
+
+    /// The bridges `start` built.
+    ///
+    /// Exposed because a Flutter add-to-app host has to hand these to
+    /// `MonfloPlugin.register(core:)` and `register(qaBridge:)`, and building a second
+    /// pair for that would be two objects observing one recorder — which is one more than the
+    /// recorder has listener slots for.
+    public private(set) static var core: CrashCore?
+    public private(set) static var qaBridge: QaBridge?
+
+    /// What `start` returned, kept for the life of the app. It owns every observer, and most
+    /// apps ignore the return value: without this it would be released at once and the app would
+    /// record no screens, taps or pictures.
+    public private(set) static var bootstrap: CrashBootstrap?
 
     /// Starts the SDK.
     ///
@@ -661,32 +771,23 @@ public enum TFCrashIOS {
     ///  3. install this process's handlers and observers.
     ///
     /// Collects nothing until `Monflo.shared.setConsent(level:)` is called.
-    /// The bridges `start` built.
-    ///
-    /// Exposed because a Flutter add-to-app host has to hand these to
-    /// `MonfloPlugin.register(core:)` and `register(qaBridge:)`, and building a second
-    /// pair for that would be two objects observing one recorder — which is one more than the
-    /// recorder has listener slots for.
-    public private(set) static var core: TFCrashCore?
-    public private(set) static var qaBridge: TFQaBridge?
-
     @discardableResult
-    public static func start(config: TFCrashConfig) -> TFCrashBootstrap {
-        let root = TFCrashBootstrap.defaultRootDirectory()
+    public static func start(config: CrashConfig) -> CrashBootstrap {
+        let root = CrashBootstrap.defaultRootDirectory()
 
-        TFCrashBootstrap.convertPendingNativeCrashes(rootDirectory: root)
+        CrashBootstrap.convertPendingNativeCrashes(rootDirectory: root)
 
-        let core = TFKotlinCoreBridge()
-        let qaBridge = TFKotlinQaBridge()
+        let core = KotlinCoreBridge()
+        let qaBridge = KotlinQaBridge()
         Self.core = core
         Self.qaBridge = qaBridge
-        let bootstrap = TFCrashBootstrap(
+        let bootstrap = CrashBootstrap(
             core: core,
             // Passing the QA bridge does not enable QA mode. The QA menu opens only once the
             // server's per-app policy says yes *and* `setQaUnlocked(true)` has been called;
             // until then this costs one retained object.
             qaBridge: qaBridge,
-            options: TFCrashBootstrapOptions(
+            options: CrashBootstrapOptions(
                 rootDirectory: root,
                 installSignalHandlers: config.installCrashHandlers,
                 enableMetricKit: config.enableMetricKit,
@@ -701,18 +802,28 @@ public enum TFCrashIOS {
 
         // publishHostInfo() runs inside bootstrap.start(); the Kotlin context provider is read
         // lazily at report time, so syncing right after is early enough.
+        Self.bootstrap = bootstrap
         bootstrap.start(currentSessionId: nativeSessionId)
         syncHostInfo()
 
         // Before start, which is what writes the first lines and stakes the "still running" marker.
-        TFIosHost.shared.log = { TFKitLog.write($0) }
-        TFIosHost.shared.isDebuggerAttached = TFHostInfo.isDebuggerAttached
+        IosHost.shared.log = { KitLog.write($0) }
+        IosHost.shared.isDebuggerAttached = HostInfo.isDebuggerAttached
 
         Monflo.shared.start(
             config: config,
-            fileStore: TFIosFileStore(),
-            contextProvider: TFIosContextProvider()
+            fileStore: IosFileStore(),
+            contextProvider: IosContextProvider()
         )
+
+        Monflo.shared.setFrameRequester { [weak bootstrap] in bootstrap?.requestFrame() }
+
+        // Consent is what creates a session. The handlers move to its folder as it begins, so a
+        // crash is stored next to the steps and pictures that led to it.
+        Monflo.shared.setSessionListener { [weak bootstrap] sessionId in
+            bootstrap?.rehomeCrashHandlers(sessionId: sessionId)
+            Monflo.shared.protectNativeSessionDirectory(sessionId: sessionId)
+        }
 
         // Keep the startup sweep off the armed directory. Without this it is deleted out from
         // under the still-open file descriptor and native crashes are lost silently.
@@ -723,11 +834,11 @@ public enum TFCrashIOS {
 
     /// Moves the crash handlers onto the live session.
     ///
-    /// Must be called after consent, because consent is what creates a session. Until then the
-    /// handlers write into a throwaway directory and a crash arrives with no breadcrumbs.
-    public static func rehomeCrashHandlers(_ bootstrap: TFCrashBootstrap) {
+    /// `start` now does this by itself when consent creates a session, so there is no need to
+    /// call it. Kept for apps that already do; calling it again changes nothing.
+    public static func rehomeCrashHandlers(_ bootstrap: CrashBootstrap) {
         guard let sessionId = Monflo.shared.activeSessionId else {
-            TFKitLog.write("Monflo [TFCrash] WARN no active session; crash handlers stay on the launch directory")
+            KitLog.write("Monflo [TFCrash] WARN no active session; crash handlers stay on the launch directory")
             return
         }
         bootstrap.rehomeCrashHandlers(sessionId: sessionId)
@@ -742,7 +853,7 @@ public enum TFCrashIOS {
     /// whatever the host already uses to identify staff: a debug menu, a support PIN, a claim on
     /// the signed-in account.
     public static func setQaUnlocked(_ unlocked: Bool) {
-        TFQaIos.shared.setUnlocked(unlocked: unlocked)
+        QaIos.shared.setUnlocked(unlocked: unlocked)
     }
 
     /// Whether shaking the phone opens the SDK's menu: the QA menu for unlocked testers, "Report a
@@ -750,14 +861,14 @@ public enum TFCrashIOS {
     /// exists. Turn it off when the app uses the shake gesture itself, and call `showShakeMenu()`.
     @MainActor
     public static func setShakeEnabled(_ enabled: Bool) {
-        TFShakeReporter.shared.isShakeEnabled = enabled
+        ShakeReporter.shared.isShakeEnabled = enabled
     }
 
     /// Opens what a shake would, for a menu item of your own. Does nothing while the server has
     /// both QA mode and shake to report off.
     @MainActor
     public static func showShakeMenu() {
-        TFShakeReporter.shared.show()
+        ShakeReporter.shared.show()
     }
 
     /// Declares that every sensitive SwiftUI view in the app is marked with `.monfloMasked()`.
@@ -768,13 +879,13 @@ public enum TFCrashIOS {
     /// Set it once you have marked signature pads, card fields, document previews and the like;
     /// taps inside a marked view still keep no coordinates. UIKit views are unaffected.
     public static func setSwiftUIMasksMarked(_ marked: Bool) {
-        TFSwiftUIMasking.masksMarked = marked
+        SwiftUIMasking.masksMarked = marked
     }
 
     /// Re-reads the QA policy. Called automatically on foreground; exposed for a host that wants
     /// the kill switch to take effect sooner than that.
     public static func refreshQaPolicy() {
-        TFQaIos.shared.refreshPolicy()
+        QaIos.shared.refreshPolicy()
     }
 
     /// Marks `screen` as fully drawn — its real content is on screen, not a placeholder.
@@ -808,10 +919,10 @@ public enum TFCrashIOS {
     /// are sent as written and are never redacted: no names, numbers or other user content.
     public static func leaveBreadcrumb(_ message: String, category: String = "app", data: [String: String] = [:]) {
         Monflo.shared.leaveBreadcrumb(
-            type: TFBreadcrumbType.custom,
+            type: BreadcrumbType.custom,
             category: category,
             message: message,
-            level: TFBreadcrumbLevel.info,
+            level: BreadcrumbLevel.info,
             data: data,
             frameSequence: nil
         )
@@ -823,30 +934,30 @@ public enum TFCrashIOS {
     /// timeout. Without it those requests simply do not appear in the recording, which looks
     /// like the SDK is broken rather than like it was never asked.
     public static func instrument(_ configuration: URLSessionConfiguration) {
-        TFQaURLProtocol.install(into: configuration)
+        QaURLProtocol.install(into: configuration)
     }
 
-    /// Copies `TFHostInfo` (Swift) into `TFIosHostInfo` (Kotlin).
+    /// Copies `HostInfo` (Swift) into `IosHostInfo` (Kotlin).
     ///
     /// Two objects rather than one because Kotlin/Native cannot read Swift statics, and the
     /// Swift layer should not have to depend on the Kotlin framework to record what it already
     /// knows. Call again after a network change if you want fresher values.
     public static func syncHostInfo() {
-        let kotlin = TFIosHostInfo.shared
-        kotlin.bundleId = TFHostInfo.bundleId
-        kotlin.version = TFHostInfo.version
-        kotlin.build = TFHostInfo.build
-        kotlin.buildId = TFHostInfo.buildId
-        kotlin.isDebugBuild = TFHostInfo.isDebugBuild
-        kotlin.networkType = TFHostInfo.networkType
-        kotlin.networkAvailable = TFHostInfo.networkAvailable
-        kotlin.networkUnmetered = TFHostInfo.networkUnmetered
-        kotlin.isJailbroken = TFHostInfo.isJailbroken
-        kotlin.screenWidth = TFHostInfo.screenWidth.map { KotlinFloat(float: $0) }
-        kotlin.screenHeight = TFHostInfo.screenHeight.map { KotlinFloat(float: $0) }
-        kotlin.screenDensity = TFHostInfo.screenDensity.map { KotlinFloat(float: $0) }
-        kotlin.batteryLevel = TFHostInfo.batteryLevel.map { KotlinFloat(float: $0) }
-        kotlin.isCharging = TFHostInfo.isCharging.map { KotlinBoolean(bool: $0) }
-        kotlin.isLowPowerMode = TFHostInfo.isLowPowerMode.map { KotlinBoolean(bool: $0) }
+        let kotlin = IosHostInfo.shared
+        kotlin.bundleId = HostInfo.bundleId
+        kotlin.version = HostInfo.version
+        kotlin.build = HostInfo.build
+        kotlin.buildId = HostInfo.buildId
+        kotlin.isDebugBuild = HostInfo.isDebugBuild
+        kotlin.networkType = HostInfo.networkType
+        kotlin.networkAvailable = HostInfo.networkAvailable
+        kotlin.networkUnmetered = HostInfo.networkUnmetered
+        kotlin.isJailbroken = HostInfo.isJailbroken
+        kotlin.screenWidth = HostInfo.screenWidth.map { KotlinFloat(float: $0) }
+        kotlin.screenHeight = HostInfo.screenHeight.map { KotlinFloat(float: $0) }
+        kotlin.screenDensity = HostInfo.screenDensity.map { KotlinFloat(float: $0) }
+        kotlin.batteryLevel = HostInfo.batteryLevel.map { KotlinFloat(float: $0) }
+        kotlin.isCharging = HostInfo.isCharging.map { KotlinBoolean(bool: $0) }
+        kotlin.isLowPowerMode = HostInfo.isLowPowerMode.map { KotlinBoolean(bool: $0) }
     }
 }

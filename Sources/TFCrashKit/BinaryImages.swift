@@ -3,8 +3,8 @@ import MachO
 
 /// A loaded Mach-O image, as the backend needs it to symbolicate.
 ///
-/// `TFKit`-prefixed to stay distinct from the Kotlin core's `TFBinaryImage`.
-public struct TFKitBinaryImage: Codable {
+/// `Kit`-prefixed to stay distinct from the Kotlin core's `BinaryImage`.
+public struct KitBinaryImage: Codable {
     public let name: String
     public let uuid: String?
     /// Where `__TEXT` is actually mapped: the segment's link-time `vmaddr` plus the ASLR slide.
@@ -36,14 +36,14 @@ public struct TFKitBinaryImage: Codable {
 /// The table is effectively fixed for a process once the app has finished launching; `dlopen`
 /// after that point is rare in an app like TRANSFLO, and a missing late image degrades one frame
 /// rather than the whole report.
-public enum TFBinaryImages {
+public enum BinaryImages {
 
     /// The table as first asked for. Walking several hundred images for every handled error would
     /// cost milliseconds, and what loads later is almost never the app's own code.
     public static let loaded = snapshot()
 
-    public static func snapshot() -> [TFKitBinaryImage] {
-        var images: [TFKitBinaryImage] = []
+    public static func snapshot() -> [KitBinaryImage] {
+        var images: [KitBinaryImage] = []
         let count = _dyld_image_count()
 
         for index in 0..<count {
@@ -55,7 +55,7 @@ public enum TFBinaryImages {
             guard let text = textSegment(of: header) else { continue }
 
             images.append(
-                TFKitBinaryImage(
+                KitBinaryImage(
                     name: (path as NSString).lastPathComponent,
                     uuid: uuid(of: header),
                     base: "0x" + String(UInt(bitPattern: slide) &+ UInt(text.vmaddr), radix: 16),

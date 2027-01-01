@@ -13,7 +13,8 @@ import ObjectiveC
 /// Instead it hooks `resume` (the one entry point every task, from every session, passes
 /// through — the technique AFNetworking used for years) and, for a sampled request, observes the
 /// task's `state` with KVO until it is `.completed`. It does not set a delegate, does not touch a
-/// body, a header or the response data, and does not change the task in any way. A class layout
+/// body, a header or the response data, and does not change the task in any way. (`TraceTracker`
+/// shares the hook and does add two headers, for hosts the environment lists.) A class layout
 /// it does not recognise just means no hook: the failure mode is "no network metrics", never a
 /// broken request.
 ///
@@ -23,7 +24,7 @@ import ObjectiveC
 /// request in a collecting session is still noted (`perfNoteRequest`), so the session's use of
 /// the endpoint is counted once. Requests the QA interceptor re-issues internally are skipped so
 /// a recorded request is not counted twice.
-enum TFPerfNetworkTracker {
+enum PerfNetworkTracker {
 
     private nonisolated(unsafe) static var installed = false
     private nonisolated(unsafe) static var observationKey: UInt8 = 0
@@ -58,7 +59,10 @@ enum TFPerfNetworkTracker {
     private static func hook(_ method: Method, _ selector: Selector) {
         let original = unsafeBitCast(method_getImplementation(method), to: ResumeIMP.self)
         let replacement: @convention(block) (AnyObject) -> Void = { object in
-            if let task = object as? URLSessionTask { TFPerfNetworkTracker.willResume(task) }
+            if let task = object as? URLSessionTask {
+                TraceTracker.willResume(task)
+                PerfNetworkTracker.willResume(task)
+            }
             original(object, selector)
         }
         method_setImplementation(method, imp_implementationWithBlock(replacement))
@@ -70,8 +74,8 @@ enum TFPerfNetworkTracker {
               let request = task.originalRequest,
               let url = request.url,
               let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
-              !TFQaURLProtocol.isInternalRequest(request),
-              let bridge = TFPerfMonitor.bridge
+              !QaURLProtocol.isInternalRequest(request),
+              let bridge = PerfMonitor.bridge
         else { return }
 
         let method = request.httpMethod ?? "GET"
@@ -103,12 +107,12 @@ enum TFPerfNetworkTracker {
 
         if let error = task.error as? URLError, error.code == .cancelled {
             // A cancellation is the app's decision, so no timing; the endpoint was still called.
-            TFPerfMonitor.bridge?.perfNoteRequest(method: method, url: url)
+            PerfMonitor.bridge?.perfNoteRequest(method: method, url: url)
             return
         }
         let status = task.error == nil ? ((task.response as? HTTPURLResponse)?.statusCode ?? 0) : 0
         let durationMs = Int64(max(0, CFAbsoluteTimeGetCurrent() - started) * 1000)
-        TFPerfMonitor.bridge?.perfRecordNetwork(method: method, url: url, statusCode: status, durationMs: durationMs)
+        PerfMonitor.bridge?.perfRecordNetwork(method: method, url: url, statusCode: status, durationMs: durationMs)
     }
 
     /// `scheme://host[:port]/path` — no query, fragment or credentials leave this function. The

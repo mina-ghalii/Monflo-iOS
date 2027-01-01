@@ -9,14 +9,14 @@ import UIKit
 /// two places, both inside a QA recording: the tester's **Take screenshot** button, and an
 /// `auto` / `video` request from the shared core, which only ever issues one when the capture
 /// config is internal and asks for pixels. Production never gets one — the shared
-/// `TFCapturePolicy` refuses it, and refuses the resulting image again if one arrives anyway.
+/// `CapturePolicy` refuses it, and refuses the resulting image again if one arrives anyway.
 ///
 /// # Masking happens before encoding
 ///
-/// Text inputs, secure fields and every `maskedViews` match are filled with an opaque block
-/// **inside the render**, before the image exists as a bitmap anyone else can read, let alone
+/// Text inputs, secure fields and every `maskedViews` match are filled with an opaque block, and
+/// the rest of the text and pictures blurred when the config says so (`QaBlur`), **inside the render**, before the image exists as a bitmap anyone else can read, let alone
 /// as a JPEG. The rectangles come from a geometry-only walk
-/// (`TFUIKitWireframeSerializer.pixelMaskRects`) taken in the same main-thread turn, once before
+/// (`UIKitWireframeSerializer.pixelMaskRects`) taken in the same main-thread turn, once before
 /// the windows are drawn and once after: an animation moves on while they are, and each mask covers
 /// both places and the path between.
 ///
@@ -38,7 +38,7 @@ import UIKit
 /// # Threads
 ///
 /// The walk and the render run on the main thread (UIKit requires it); JPEG encoding does not.
-public enum TFQaScreenshot {
+public enum QaScreenshot {
 
     public struct Result {
         public let jpeg: Data
@@ -53,7 +53,7 @@ public enum TFQaScreenshot {
     /// plugin. Called on the main thread; must call back exactly once with rectangles in the
     /// Flutter view's logical pixels (= points), or nil to mask the whole surface.
     public nonisolated(unsafe) static var flutterMaskProvider:
-        ((@escaping ([CGRect]?) -> Void) -> Void)?
+        ((@escaping (QaMasks?) -> Void) -> Void)?
 
     private static let providerTimeout: TimeInterval = 0.4
     private static let encodeQueue = DispatchQueue(label: "io.github.minaghalii.tfcrash.qa.encode", qos: .utility)
@@ -66,12 +66,11 @@ public enum TFQaScreenshot {
     @MainActor
     public static func capture(
         scaleFactor: CGFloat = 1,
-        maskedViews: [String],
+        rules: QaPixelMaskRules,
         maxDimension: CGFloat = 1_400,
         quality: CGFloat = 0.7,
         completion: @escaping (Result?) -> Void
     ) {
-        let rules = TFQaPixelMaskRules(maskedViews: maskedViews)
         let windows = visibleWindows()
         guard let reference = windows.last,
               reference.bounds.width > 0, reference.bounds.height > 0 else {
@@ -80,7 +79,8 @@ public enum TFQaScreenshot {
         }
 
         let (nativeMasks, flutterSurfaces) = maskRects(in: windows, rules: rules)
-        let finish: ([CGRect]) -> Void = { masks in
+        let wholeSurfaces = nativeMasks + QaMasks(solid: flutterSurfaces)
+        let finish: (QaMasks) -> Void = { masks in
             guard let image = render(
                 windows: windows, reference: reference, rules: rules, masks: masks, asked: flutterSurfaces,
                 scaleFactor: scaleFactor, maxDimension: maxDimension
@@ -108,7 +108,7 @@ public enum TFQaScreenshot {
             return
         }
         guard let provider = flutterMaskProvider else {
-            finish(nativeMasks + flutterSurfaces)
+            finish(wholeSurfaces)
             return
         }
 
@@ -117,19 +117,19 @@ public enum TFQaScreenshot {
         DispatchQueue.main.asyncAfter(deadline: .now() + providerTimeout) {
             guard !answered else { return }
             answered = true
-            finish(nativeMasks + flutterSurfaces)
+            finish(wholeSurfaces)
         }
-        provider { dartRects in
+        provider { dartMasks in
             DispatchQueue.main.async {
                 guard !answered else { return }
                 answered = true
-                guard let dartRects, let surface = flutterSurfaces.first else {
-                    finish(nativeMasks + flutterSurfaces)
+                guard let dartMasks, let surface = flutterSurfaces.first else {
+                    finish(wholeSurfaces)
                     return
                 }
-                let placed = dartRects.map { $0.offsetBy(dx: surface.minX, dy: surface.minY) }
+                let placed = dartMasks.offsetBy(dx: surface.minX, dy: surface.minY).styled(rules)
                 // Any further Flutter surface had nobody to answer for it.
-                finish(nativeMasks + placed + flutterSurfaces.dropFirst())
+                finish(nativeMasks + placed + QaMasks(solid: Array(flutterSurfaces.dropFirst())))
             }
         }
     }
@@ -138,14 +138,15 @@ public enum TFQaScreenshot {
     @MainActor
     private static func maskRects(
         in windows: [UIWindow],
-        rules: TFQaPixelMaskRules
-    ) -> ([CGRect], [CGRect]) {
-        var masks: [CGRect] = []
+        rules: QaPixelMaskRules
+    ) -> (QaMasks, [CGRect]) {
+        var masks = QaMasks()
         var flutter: [CGRect] = []
         for window in windows {
-            let found = TFUIKitWireframeSerializer.pixelMaskRects(in: window, rules: rules)
+            let found = UIKitWireframeSerializer.pixelMaskRects(in: window, rules: rules)
             let origin = window.frame.origin
-            masks += (found.masks + found.movingFlutterSurfaces).map { $0.offsetBy(dx: origin.x, dy: origin.y) }
+            let own = QaMasks(solid: found.masks + found.movingFlutterSurfaces, soft: found.soft)
+            masks = masks + own.offsetBy(dx: origin.x, dy: origin.y).styled(rules)
             flutter += found.flutterSurfaces.map { $0.offsetBy(dx: origin.x, dy: origin.y) }
         }
         return (masks, flutter)
@@ -156,8 +157,8 @@ public enum TFQaScreenshot {
     private static func render(
         windows: [UIWindow],
         reference: UIWindow,
-        rules: TFQaPixelMaskRules,
-        masks: [CGRect],
+        rules: QaPixelMaskRules,
+        masks: QaMasks,
         asked: [CGRect],
         scaleFactor: CGFloat,
         maxDimension: CGFloat
@@ -181,7 +182,7 @@ public enum TFQaScreenshot {
         let (before, surfaces) = maskRects(in: windows, rules: rules)
         // A Flutter surface that came up meanwhile is one nobody answered for.
         let unanswered = surfaces.filter { !asked.contains($0) }
-        var regions: [CGRect] = []
+        var regions = 0
         let renderer = UIGraphicsImageRenderer(bounds: bounds, format: format)
         let image = renderer.image { context in
             UIColor.systemBackground.setFill()
@@ -193,18 +194,28 @@ public enum TFQaScreenshot {
             }
             // The masks, inside the same render: the unmasked image never exists outside it.
             let after = maskRects(in: windows, rules: rules).0
-            regions = pixelAligned(sweptMasks(masks, before, after) + unanswered, scale: scale, size: bounds.size)
-            TFQaPixelMaskRules.fillColor.setFill()
-            for region in regions { context.fill(region) }
+            let solid = pixelAligned(
+                sweptMasks(masks.solid, before.solid, after.solid) + unanswered, scale: scale, size: bounds.size
+            )
+            let soft = pixelAligned(
+                sweptMasks(masks.soft, before.soft, after.soft), scale: scale, size: bounds.size
+            )
+            QaPixelMaskRules.fillColor.setFill()
+            for region in solid { context.fill(region) }
+            // Blurred after the blocks are down, so nothing typed can bleed into the blur around it.
+            QaBlur.blur(soft, in: context.cgContext, bounds: bounds, scale: scale)
+            QaPixelMaskRules.fillColor.setFill()
+            for region in solid { context.fill(region) }
+            regions = solid.count + soft.count
         }
-        return (image, scale, regions.count)
+        return (image, scale, regions)
     }
 
     /// Points in, points out, grown outwards to the image's own pixels. A video frame has fewer
     /// pixels than points, and a mask ending inside one would leave it half unmasked.
     static func pixelAligned(_ masks: [CGRect], scale: CGFloat, size: CGSize) -> [CGRect] {
         let image = CGSize(width: ceil(size.width * scale), height: ceil(size.height * scale))
-        return TFQaPixelMaskRules.imageRects(masks, scale: scale, imageSize: image).map {
+        return QaPixelMaskRules.imageRects(masks, scale: scale, imageSize: image).map {
             CGRect(
                 x: $0.minX / scale, y: $0.minY / scale, width: $0.width / scale, height: $0.height / scale
             )
@@ -239,7 +250,7 @@ public enum TFQaScreenshot {
     /// shown, iOS keeps a full-screen `UITextEffectsWindow` above the app, and `drawHierarchy`
     /// renders it as opaque black. Drawing it painted every later screenshot solid black.
     static func isCapturable(_ window: UIWindow) -> Bool {
-        !(window is TFQaOverlayWindow) && !TFUsageTapInfo.isKeyboardWindow(window)
+        !(window is QaOverlayWindow) && !UsageTapInfo.isKeyboardWindow(window)
             && !window.isHidden && window.alpha > 0.01
     }
 }

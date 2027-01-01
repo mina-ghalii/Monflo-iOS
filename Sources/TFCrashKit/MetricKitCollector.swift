@@ -9,7 +9,7 @@ import MetricKit
 /// Mach exception port, so it cannot conflict with another crash reporter, and the stacks arrive
 /// already symbolicated on-device.
 ///
-/// The trade-offs, and why it does not replace `TFSignalHandler`:
+/// The trade-offs, and why it does not replace `SignalHandler`:
 ///  - payloads are delivered on Apple's schedule, typically once a day, not at the next launch;
 ///  - a payload cannot carry our breadcrumbs or wireframe frames, because by the time it arrives
 ///    the session it belongs to is long gone.
@@ -17,11 +17,11 @@ import MetricKit
 /// So MetricKit runs *alongside* the signal handler: it is the safety net that catches hangs,
 /// disk-write exceptions and CPU terminations we would otherwise never see, and it corroborates
 /// crashes the handler already reported.
-public final class TFMetricKitCollector: NSObject {
+public final class MetricKitCollector: NSObject {
 
-    private weak var core: TFCrashCore?
+    private weak var core: CrashCore?
 
-    public init(core: TFCrashCore) {
+    public init(core: CrashCore) {
         self.core = core
         super.init()
     }
@@ -40,7 +40,7 @@ public final class TFMetricKitCollector: NSObject {
 }
 
 #if canImport(MetricKit) && !targetEnvironment(simulator)
-extension TFMetricKitCollector: MXMetricManagerSubscriber {
+extension MetricKitCollector: MXMetricManagerSubscriber {
 
     public func didReceive(_ payloads: [MXMetricPayload]) {
         // Performance metrics are out of scope for Phase 1. Ignored deliberately rather than
